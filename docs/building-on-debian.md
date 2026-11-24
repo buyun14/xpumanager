@@ -25,6 +25,7 @@
   - [5. meson install 剥离 RPATH](#5-meson-install-剥离-rpath)
   - [6. 核心问题：loader 与驱动版本必须匹配](#6-核心问题loader-与驱动版本必须匹配)
 - [根本矛盾：README 与 conanfile.py 的版本要求不一致](#根本矛盾readme-与-conanfilepy-的版本要求不一致)
+- [Level Zero loader 升级（1.24.1 → 1.36.0）](#level-zero-loader-升级loader-1241--1360)
 - [SYSMAN 兼容垫片](#sysman-兼容垫片)
 - [xpumd Go 绑定的 Level Zero 头文件版本](#xpumd-go-绑定的-level-zero-头文件版本)
 - [已知限制](#已知限制)
@@ -52,7 +53,10 @@ $ xpu-smi discovery
 |---|---|
 | 编译 | 115/115 目标完成，`-Werror` 下零警告 |
 | 运行 | `discovery` / `--query-gpu` / `--display` / `--loop` 均正常 |
-| 降级项 | 3 个 SYSMAN 诊断接口不可用（见[已知限制](#已知限制)） |
+| Level Zero | loader **1.36.0**（GitHub release 安装），导出 923 个符号 |
+| SYSMAN 垫片 | **已废弃**（loader 1.36.0 原生导出那 3 个符号） |
+| xpumd | `make build`（非 stub）**成功**，真实硬件采集 34 条指标 |
+| 降级项 | 3 个 SYSMAN 诊断接口在**驱动侧**不支持（见[已知限制](#已知限制)） |
 
 ---
 
@@ -60,15 +64,20 @@ $ xpu-smi discovery
 
 ```
 操作系统    Debian GNU/Linux 13 (trixie)
-内核        6.12.107+deb13-amd64
+内核        6.12.113+deb13-amd64
 架构        x86_64
 CPU         20 核 / 125 GiB 内存
 GPU         Intel Battlemage G21 [Arc B580]  @ 0000:04:00.0
 内核驱动    xe (CONFIG_DRM_XE=m)
 用户态驱动  libze-intel-gpu1 25.31.34666.3-1
-Level Zero  libze1 1.24.1-2
+Level Zero  libze1 1.36.0（由 GitHub release 手工安装，非 apt）
 编译器      gcc-13 / g++-13 13.3.0
 ```
+
+> **2026-11-24 更新**：系统 Level Zero loader 已从 1.24.1 升级到 **1.36.0**。
+> 这一步改变了本文档中多处结论 —— SYSMAN 兼容垫片**不再需要**，
+> `xpumd` 的 `make build`（非 stub）**也能通过**。
+> 详见 [Level Zero loader 升级](#level-zero-loader-升级loader-1241--1360)。
 
 ### 与上游 CI 的差异
 
@@ -78,7 +87,7 @@ Level Zero  libze1 1.24.1-2
 | 项 | 上游 CI | 本机 |
 |---|---|---|
 | 发行版 | Ubuntu 24.04 | Debian 13 |
-| Level Zero loader | Conan 1.33.1 | 系统 1.24.1 |
+| Level Zero loader | Conan 1.33.1 | 系统 1.36.0 |
 | Python 管理 | `--break-system-packages` | `EXTERNALLY-MANAGED` |
 | GPU | Arc Pro（官方支持） | Arc B580（非 Pro） |
 
@@ -130,12 +139,18 @@ conan create recipes/igsc
 conan install . --output-folder=.conan/ --build=missing -s build_type=Release \
   -o '&:use_system_curl=True' -o '&:use_system_hwloc=True'
 
-# 6) 配置与编译（见下方说明启用 SYSMAN 垫片）
+# 6) 配置与编译（loader 1.36.0 下**无需** SYSMAN 垫片）
 meson setup builddir --native-file .conan/conan_meson_native.ini \
-  -Dprefix=/usr -Dlevel_zero_sysman_compat=true
+  -Dprefix=/usr
 meson compile -C builddir
 meson install -C builddir
 ```
+
+> **注意**：若系统 loader 仍是 1.24.1，必须加 `-Dlevel_zero_sysman_compat=true`，
+> 详见 [SYSMAN 兼容垫片](#sysman-兼容垫片)。
+> meson 版本必须与原 builddir 一致（1.12.1），否则 `meson configure` 会报
+> `build.dat references functions or classes that don't exist`，
+> 需用 `meson setup --reconfigure` 重新配置。
 
 ### 选项说明
 
@@ -143,8 +158,8 @@ meson install -C builddir
 |---|---|---|
 | `-o use_system_curl=True` | **建议** | 系统 curl 8.14.1 > 要求 8.5.0，跳过源码编译 |
 | `-o use_system_hwloc=True` | **建议** | 系统 hwloc 2.14.0 > 要求 2.9.3，同上 |
-| `-Dlevel_zero_sysman_compat=true` | 本机**必需** | 见 [SYSMAN 兼容垫片](#sysman-兼容垫片) |
-| `-o use_system_levelzero=True` | **不要使用** | 系统 loader 1.24.1 低于所需 1.33.1 |
+| `-Dlevel_zero_sysman_compat=true` | loader < 1.36 时必需 | 见 [SYSMAN 兼容垫片](#sysman-兼容垫片) |
+| `-o use_system_levelzero=True` | **不要使用** | 会让 cgo 用系统头文件，API 版本断言失败 |
 | `-Db_lto=false` | 可选 | 缩短编译时间 |
 | `-D werror=false` | GCC ≥ 14 时需要 | 见[编译器版本](#4-编译器版本与--werror) |
 
@@ -296,7 +311,68 @@ check_drivers(flags=ZE_INIT_FLAG_GPU_ONLY)
 **教训**：不要试图通过升级 loader 来解决符号缺失。
 **loader 与驱动必须是厂商配套的版本组合。**
 
+> **2026-11-24 修正**：上述「loader 必须与驱动配套」的结论**只在 loader 1.24.1
+> 这个特定版本上成立**。实测把系统 loader 升级到 **1.36.0** 后，与**同一个**
+> 驱动 25.31.34666 搭配可以正常工作，`zeInit()` 成功。
+> loader 的 DDI 表版本（1.36.0 内含 `loader_driver_ddi46` ~ `ddi54`）
+> 向下兼容旧驱动，因此「loader 过新导致 UNSUPPORTED_VERSION」并非普遍规律，
+> 而取决于具体版本组合。参见
+> [Level Zero loader 升级](#level-zero-loader-升级loader-1241--1360)。
+
 **正确做法**：保留系统 loader，只补上它确实缺失的符号 —— 见下一节。
+
+---
+
+## Level Zero loader 升级（1.24.1 → 1.36.0）
+
+这是 2026-11-24 做的关键一步，直接消除了 SYSMAN 垫片和 stub 构建这两处补丁。
+
+### 为什么能升级
+
+之前担心「loader 过新 → `zeInit()` 报 `ZE_RESULT_ERROR_UNSUPPORTED_VERSION`」，
+但实测 loader **1.36.0 + 驱动 25.31.34666** 组合工作正常。
+1.36.0 的 DDI 表（`loader_driver_ddi46` ~ `ddi54`）向下覆盖旧驱动。
+
+### 安装步骤
+
+Debian 13 仓库只有 `libze1 1.24.1-2`，且 apt 源中无更高版本。
+从 Intel 官方 GitHub release 取：
+
+```bash
+# 1) 取公钥并验证签名
+gpg --keyserver keyserver.ubuntu.com --recv-keys FA26F9ABC393CB1B851D061BA00302178DE462E4
+#    签名验证：gpg --verify sig.asc libze1_1.36.0.deb
+#    → "完好的签名，来自于 'Intel oneAPI Level Zero Developers'"
+
+# 2) libze-dev 依赖 libze1 严格同版本，必须一起升
+dpkg -i libze1_1.36.0+u24.04_amd64.deb libze-dev_1.36.0+u24.04_amd64.deb
+```
+
+### 关键坑：三件套必须同版本一起换
+
+`libze1` 包内含三个 SONAME 相同的库：
+
+```
+libze_loader.so.1         -> libze_loader.so.1.36.0
+libze_tracing_layer.so.1  -> libze_tracing_layer.so.1.36.0
+libze_validation_layer.so.1 -> libze_validation_layer.so.1.36.0
+```
+
+**只替换 loader 而留下 1.24.1 的 tracing/validation 层，会导致 vLLM 报**
+`XPU device count is zero` → `No XPU devices are available`。
+
+这个故障**单进程 torch 测试测不出来**（torch 走 RPATH 解析），
+只有 vLLM 这类走 `LD_LIBRARY_PATH` 的进程才会暴露。
+诊断时务必**三件套一起**替换再验证。
+
+### 升级后的收益
+
+- loader 1.36.0 导出 **923** 个符号，1.24.1 只有 **737** 个
+- 补齐了 Go 绑定缺失的全部 **15 个** SYSMAN 符号
+  （`zesRasGetStateExp2`、`zesPowerGetLimitsExt2`、`zesInfoLog*Ext`、
+  `zesDevicePciLinkSpeedUpdateExt` 等）
+- `meson setup` **不再需要** `-Dlevel_zero_sysman_compat=true`
+- `xpumd` 的 `make build`（非 stub）**可以成功**
 
 ---
 
@@ -314,17 +390,22 @@ check_drivers(flags=ZE_INIT_FLAG_GPU_ONLY)
 对于不自带 Level Zero 1.33.1 的发行版，按 README 判断「依赖已满足」的用户，
 实际会在运行时遭遇符号缺失。
 
-> 本机 Debian 13 仓库仅提供 `libze1 1.24.1-2`，且 apt 源中无更高版本。
-> 已尝试 Intel 官方仓库（`apt.repos.intel.com/oneapi`、`repositories.intel.com/gpu`），
-> 均未获得更新的 level-zero 包。
+> **解法**：Debian 13 仓库只提供 `libze1 1.24.1-2`，但可以从
+> [oneapi-src/level-zero](https://github.com/oneapi-src/level-zero) 的
+> GitHub release 直接取 `libze1_1.36.0+u24.04_amd64.deb` 安装。
+> 见 [Level Zero loader 升级](#level-zero-loader-升级loader-1241--1360)。
 
 ---
 
 ## SYSMAN 兼容垫片
 
-在保留系统 loader 的前提下，只需补齐缺失的符号。
+> **2026-11-24 起本节仅在 loader < 1.36 时适用**。
+> loader 升级到 1.36.0 后，三个符号由 loader 原生导出，
+> 应使用 `-Dlevel_zero_sysman_compat=false`（默认值），让真实实现生效。
+
+在保留旧系统 loader 的前提下，只需补齐缺失的符号。
 比对 xpu-smi 所需的全部 **112 个** Level Zero 外部符号
-（启用垫片前）后确认，系统 loader **仅缺 3 个**：
+（启用垫片前）后确认，loader 1.24.1 **仅缺 3 个**：
 
 ```
 zesDevicePciLinkSpeedUpdateExt
@@ -381,7 +462,12 @@ _level_zero_header_minor_API_version_too_old =
 ```
 
 绑定生成于 Level Zero API **1.19**（`API_VERSION_CURRENT = 65555`），
-而系统头文件只有 API **1.13**（loader 1.24.1 自带），差值 `-6` → 负数数组长度。
+而当时的系统头文件只有 API **1.13**（loader 1.24.1 自带），差值 `-6` → 负数数组长度。
+
+> **2026-11-24 更新**：系统 `libze-dev` 已升到 **1.36.0**，
+> 其头文件 API 版本高于 1.19，该断言**自然通过**。
+> 但仓库里 vendored 的 1.19 头文件方案**依然有效且更可控**
+> （头文件版本与仓库绑定严格对应），建议保留。
 
 注意：**这与 SYSMAN 垫片是两回事**。垫片补的是**运行时**符号缺失，
 这里是**编译期**头文件版本不匹配。
@@ -423,7 +509,7 @@ export PKG_CONFIG_PATH=/public/vllm/.pkgconfig:$PKG_CONFIG_PATH
 ```
 
 Go 绑定通过 cgo **直接调用**这些 SYSMAN 扩展函数，
-而系统 loader 1.24.1 完全没有导出它们。共缺 **15 个**：
+而 loader 1.24.1 完全没有导出它们。共缺 **15 个**：
 
 | 类别 | 符号 |
 |---|---|
@@ -435,7 +521,21 @@ Go 绑定通过 cgo **直接调用**这些 SYSMAN 扩展函数，
 这与 C++ 侧的 SYSMAN 垫片是**同一个根因**（loader 太老），只是 Go 侧
 无法像 C++ 那样在目标文件里塞桩 —— cgo 绑定是直接外部引用。
 
-**解决：用上游自带的 stub driver 构建**（上游 CI 的常规路径）。
+> **2026-11-24 更新**：系统 loader 升级到 **1.36.0** 后，
+> 这 15 个符号**全部由 loader 原生导出**，
+> 因此 `make build`（非 stub）**现在可以直接成功**：
+>
+> ```bash
+> cd xpumd
+> export GOPROXY=https://goproxy.cn,direct
+> export GOSUMDB=sum.golang.google.cn
+> export PKG_CONFIG_PATH=/public/vllm/.pkgconfig:$PKG_CONFIG_PATH
+> make build              # 产出 dist/xpumd 和 dist/xpuinfo-cli
+> ```
+>
+> 验证：`ldd -r dist/xpumd | grep -c 'undefined symbol'` → **0**。
+
+**（loader 较旧时的）解决：用上游自带的 stub driver 构建**（上游 CI 的常规路径）。
 `level-zero-go/level-zero-stub/` 实现了全部 146 个 SYSMAN 符号：
 
 ```bash
@@ -455,9 +555,44 @@ SYSMAN_STUB_CONFIG=level-zero-go/level-zero-stub/example-config.yaml \
   ./dist-stub/xpumd --config config-example.yaml
 ```
 
-> **注意**：`make build`（非 stub）在本机**必然失败**，
-> 因为它链接的是系统 loader 1.24.1。
-> 生产部署需要 loader 1.34.0 + 配套驱动（见[第 6 节](#6-核心问题loader-与驱动版本必须匹配)）。
+> **注意**：`make build-stub` 用的是 stub driver，指标来自模拟设备，
+> **不是真实硬件**。loader ≥ 1.36 时应优先用 `make build`。
+
+### xpumd 运行时配置（本机实测）
+
+`config-example.yaml` 里的 Prometheus exporter 默认端口 `8080`，
+collector 自身的 telemetry 默认绑 `localhost:8888`。
+本机 `8888` 被 docker 占用，实测可行的配置：
+
+```yaml
+exporters:
+  prometheus:
+    endpoint: "127.0.0.1:18888"     # 换成空闲端口
+
+service:
+  telemetry:
+    metrics:
+      readers:                       # collector v0.165 用 readers 语法
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 18889           # 必须与上面的 exporter 端口不同
+```
+
+> 旧写法 `service.telemetry.metrics.address` 在 v0.165 已失效，
+> 会报 `'migration.MetricsConfigV030' has invalid keys: address`。
+
+启动后确认：
+
+```bash
+curl -s http://127.0.0.1:18888/metrics | grep -c '^hw_'   # 本机 34 条真实指标
+```
+
+实测 `make build` 的产物在真实 Arc B580 上采集到
+`hw_gpu_info`、`hw_memory_*`、`hw_power_*`、`hw_energy_joules_total`、
+`hw_frequency_*` 等指标，`sysman/ras.go` 报
+`Sysman RAS error sets {created: 0, enumerated: 0}`（消费卡无 RAS 记录，属正常）。
 
 ### 顺带：Go 模块代理
 
@@ -481,20 +616,31 @@ export GOSUMDB=sum.golang.google.cn
 
 以下 3 项功能在本机不可用，属**预期的降级行为**：
 
-| 功能 | 受影响接口 |
-|---|---|
-| PCIe 链路降速 | `zesDevicePciLinkSpeedUpdateExt` |
-| per-tile RAS 错误计数 | `zesRasGetStateExp2` |
-| RAS 类别查询 | `zesRasGetSupportedCategoriesExp` |
+| 功能 | 受影响接口 | 原因 |
+|---|---|---|
+| PCIe 链路降速 | `zesDevicePciLinkSpeedUpdateExt` | 驱动侧不支持 |
+| per-tile RAS 错误计数 | `zesRasGetStateExp2` | 驱动侧不支持 |
+| RAS 类别查询 | `zesRasGetSupportedCategoriesExp` | 驱动侧不支持 |
+
+> **2026-11-24 更新**：loader 升级到 1.36.0 后，这 3 个接口**已能正常调用**，
+> 返回的是驱动给出的 `ZE_RESULT_ERROR_UNSUPPORTED_FEATURE` ——
+> 即 **loader 侧已通，是消费级 Arc B580 的驱动/硬件本身不支持**。
+> 旧版（loader 1.24.1 + 垫片）是在 loader 侧就被挡掉。
+>
+> 实测日志：`xpu-smi raslog` 输出
+> `Failed to query extension properties. 0x78000003 (ZE_RESULT_ERROR_UNSUPPORTED_FEATURE)`。
+> 这是**真实的能力探测结果**，不再是垫片的假响应。
 
 其余功能（设备枚举、遥测、功耗/风扇、固件更新、ECC）
 均基于 Level Zero 稳定接口，不受影响。
 
 ### 驱动升级
 
-若需启用上述功能，需将 **loader 与 GPU 驱动一并**升级到 1.33.1 配套版本。
-仅升级其一不可行（见[第 6 节](#6-核心问题loader-与驱动版本必须匹配)）。
-本机 apt 源暂无可用版本。
+若需启用上述功能，需将 **loader 与 GPU 驱动一并**升级。
+实测 loader 1.36.0 + 驱动 25.31.34666 组合可以正常工作；
+更高的驱动版本（compute-runtime ≥ 25.48）在本机 6.12 内核上会
+直接 `Abort`（`gmm_helper/resource_info.cpp` / `command_stream_receiver.cpp`），
+需先升级内核到 6.14+/7.x。
 
 ---
 
@@ -513,11 +659,19 @@ ls /usr/local/lib/libze_loader* 2>/dev/null || echo "已清理"
 # 3. 程序应加载系统 loader
 ldd /usr/bin/xpu-smi | grep ze_loader
 # 期望：/lib/x86_64-linux-gnu/libze_loader.so.1
+
+# 4. loader 三件套应同版本（升级后务必检查）
+ls -l /usr/lib/x86_64-linux-gnu/libze_{loader,tracing_layer,validation_layer}.so.1
+# 期望：三个都指向 .so.1.36.0
 ```
 
 > `/usr/local/lib` 在 `/etc/ld.so.conf.d/` 中的优先级**低于**
 > `/usr/lib/x86_64-linux-gnu`，因此把新 loader 放在那里不会影响
-> 其他软件（如 vLLM）继续使用系统原有的 1.24.1。
+> 其他软件（如 vLLM）继续使用系统原有的 loader。
+>
+> 升级 loader 后 **vLLM 也要一并验证**：
+> 它走 `LD_LIBRARY_PATH` 解析 loader，三件套版本不一致会导致
+> `XPU device count is zero`。
 
 ---
 
@@ -526,4 +680,7 @@ ldd /usr/bin/xpu-smi | grep ze_loader
 - 上游构建文档：[../BUILDING.md](../BUILDING.md)
 - 上游 CI 构建环境：[../.github/docker/Dockerfile.coverage](../.github/docker/Dockerfile.coverage)
 - Level Zero 发行说明：<https://github.com/oneapi-src/level-zero/releases>
+- Level Zero loader 1.36.0 下载：
+  <https://github.com/oneapi-src/level-zero/releases/tag/v1.36.0>
+  （`libze1_1.36.0+u24.04_amd64.deb` / `libze-dev_1.36.0+u24.04_amd64.deb`）
 - Intel GPU 驱动安装指南：<https://dgpu-docs.intel.com/installation-guides/index.html>
