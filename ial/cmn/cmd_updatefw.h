@@ -19,6 +19,11 @@ public:
 	~cmdUpdateFW(){};
 	void help(HELP helpType = FULL_HELP);
 	int run(arg_struct *args);
+
+private:
+	// Helpers of run(). They use no state of the command, so they are static.
+	static std::vector<devInfo *> oneDevicePerAmc(std::vector<devInfo> &deviceList);
+	static std::string survivabilityRefusal(const devInfo &device, const std::string &type);
 };
 
 #endif

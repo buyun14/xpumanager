@@ -16,9 +16,11 @@
 #include "pldm_platform.h"
 #include "pldm_pdr_manager.h"
 #include "pldm_amc_gpu_reset.h"
+#include "amc_svn.h"
 #include <i2c_interface.h>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -160,8 +162,8 @@ private:
 	i2cdataPldmInfo *mI2cPldmRead, *mI2cPldmWrite;
 	std::mutex *progMutex;
 
-	InstanceIdPool mPldmIds; // PLDM requests, every PLDM Type (DSP0240)
-	std::string mGpuBdf;	 ///< BDF of the GPU this AMC belongs to, used to name it in log messages
+	InstanceIdPool mPldmIds{amcRandomInstanceId()}; // PLDM requests, every PLDM Type (DSP0240)
+	std::string mGpuBdf; ///< BDF of the GPU this AMC belongs to, used to name it in log messages
 
 	// pldm Firmware Update datastructures
 	struct fwuRequestUpdate mReqUpdate = {};
@@ -278,6 +280,7 @@ private:
 	uint8_t fwUpdComponent(uint8_t comp);
 	fwuTransferResult fwUpdWaitForReadyXfer();
 	uint8_t fwUpdUpdateComponentResp();
+	void fwUpdPlanSvnDelay(const std::vector<uint8_t> &comps);
 
 	// pldm FwUpdate Command Helper
 	uint8_t fwReqUpdate();
@@ -296,6 +299,11 @@ private:
 	std::vector<uint8_t> mFwParamRawData; // PLDM payload of the GetFirmwareParameters response
 	std::string mFwParamActiveVersion;	  // ActiveComponentImageSetVersionString
 	bool mFwParamsInitialized;
+	// Capabilities and components of the last GetFirmwareParameters response, for the SVN state
+	amcFwParamTable mFwParamTable;
+	uint8_t readFwParamTable();
+	// ComponentIdentifiers whose UpdateComponent requests the Security Revision Number Delayed Update
+	std::vector<uint16_t> mSvnDelayComps;
 	struct fwuStageState;
 	fwuTransferResult readFromFD();
 	void fwUpdReportStageTimeout(const fwuStageState &st);
@@ -335,7 +343,8 @@ private:
 	void clearFruTableData();
 
 	// PLDM Platform APIs
-	uint8_t pfMonCtrlInitialize();
+	using PdrStopPredicate = std::function<bool(const PdrRecord &)>;
+	uint8_t pfMonCtrlInitialize(const PdrStopPredicate &stopWhen = nullptr);
 	uint8_t pfMonCtrlCmd(uint8_t cmd, uint8_t size);
 	uint8_t processPlatformResponse(uint8_t cmd, uint8_t id);
 	uint8_t pfGetPdrRepositoryInfo();
@@ -343,7 +352,7 @@ private:
 	uint8_t pfPdrRepoRespPayload();
 	uint8_t pfPdrRespPayload();
 	uint8_t pfSensorReadingRespPayload();
-	uint8_t pfGetTotalPdrs();
+	uint8_t pfGetTotalPdrs(const PdrStopPredicate &stopWhen = nullptr);
 	uint8_t pfGetSensorValuesByUnit(sensorUnits unit);
 	uint8_t pfGetSensorValuesById(uint16_t sensorId);
 	uint8_t pfGetSensorValue(const pldmNumericSensorValuePdr *sensor);
@@ -387,6 +396,7 @@ public:
 	uint8_t getFruPartNum(char *partNumber, size_t &bufferSize);
 	uint8_t getFruTdp(char *tdp, size_t &bufferSize);
 	uint8_t getAmcVersion(char *version, size_t *bufferSize);
+	uint8_t getSvnState(amcSvnState &state);
 	~pldm() { cleanup(); }
 
 	// pldm Base APIs
@@ -410,6 +420,8 @@ public:
 	}
 	// True when the last tryLockBus() failed because the AMC's I2C device is held by another process
 	bool isI2cBusy() { return mBus != nullptr && mBus->isBusy(); }
+	// When initialize() last failed; amclib tries the card again once enough time has passed
+	std::chrono::steady_clock::time_point mInitFailedAt{};
 	// Set while a wait for the bus has timed out and the bus has not been acquired since, so
 	// later calls fail fast instead of each waiting again
 	bool mBusWaitExpired = false;

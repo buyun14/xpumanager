@@ -293,6 +293,39 @@ func TestSysmanErrors(t *testing.T) {
 	})
 }
 
+// TestCounterReset verifies that rates and ratios are not derived from counters
+// that go backwards (e.g. reset), which would otherwise be seen as huge
+// wrapped diffs.
+func TestCounterReset(t *testing.T) {
+	assertConfig, err := loadAssertions(t)
+	if err != nil {
+		t.Fatalf("failed to load assertions: %v", err)
+	}
+
+	tc := newTestConfig(t)
+	t.Cleanup(func() { tc.cleanup(t) })
+	tc.setup(t)
+
+	tunnel := tc.forwardPort(t, servicePort)
+	t.Cleanup(tunnel.stop)
+	endpoint := tunnel.endpoint()
+
+	t.Run("InitialState", func(t *testing.T) {
+		requireScenarioConfig(t, assertConfig, path.Base(t.Name())).waitFor(t, endpoint, 30*time.Second)
+	})
+
+	t.Run("Reset", func(t *testing.T) {
+		tc.loadStubDriverConfig(t)
+		requireScenarioConfig(t, assertConfig, path.Base(t.Name())).waitFor(t, endpoint, 30*time.Second)
+	})
+
+	// Values advancing from the reset ones are used again
+	t.Run("AfterReset", func(t *testing.T) {
+		tc.loadStubDriverConfig(t)
+		requireScenarioConfig(t, assertConfig, path.Base(t.Name())).waitFor(t, endpoint, 30*time.Second)
+	})
+}
+
 // TestXpuinfo verifies the gRPC streams of the intel_xpu_info exporter.
 func TestXpuinfo(t *testing.T) {
 	tc := newTestConfig(t)
@@ -545,4 +578,42 @@ func TestInfoLogs(t *testing.T) {
 		assert.GreaterOrEqual(t, metricValue(metric), float64(2*droppedPerCall),
 			"dropped info log record count mismatch")
 	})
+}
+
+// TestDeviceEvents verifies the log records emitted on Sysman device events.
+func TestDeviceEvents(t *testing.T) {
+	tc := newTestConfig(t)
+	t.Cleanup(func() { tc.cleanup(t) })
+	tc.setup(t)
+
+	wantAttrs := map[string]string{
+		"hw.id":            "12345678-0000-0000-0000-000000000000",
+		"hw.name":          "gpu-1",
+		"hw.model":         "Super 3000",
+		"hw.serial_number": "SN-0001",
+		"pci.bdf":          "0000:05:00.0",
+		"pci.device_id":    "0bd5",
+		"pci.vendor_id":    "1234",
+	}
+
+	tests := []struct {
+		event    string
+		severity string
+	}{
+		{event: "RAS_CORRECTABLE_ERRORS", severity: "Warn"},
+		{event: "RAS_UNCORRECTABLE_ERRORS", severity: "Error"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.event, func(t *testing.T) {
+			eventName := "com.intel.gpu." + tt.event
+			records, err := newOtlpLogReader(tc).poll(matchEventName(eventName), 1, 60*time.Second)
+			require.NoError(t, err, "error reading device event records")
+			require.NotEmpty(t, records, "no %s event record found", eventName)
+
+			rec := records[0]
+			assert.Equal(t, []byte(tt.event), rec.Body, "device event record body mismatch")
+			assert.Equal(t, tt.severity, rec.SeverityText, "device event record severity mismatch")
+			assert.Equal(t, wantAttrs, rec.Attributes, "device event record attributes mismatch")
+		})
+	}
 }

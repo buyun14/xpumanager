@@ -155,8 +155,8 @@ type driverEventListener struct {
 	// drvIdx identifies the driver in the logged messages.
 	drvIdx int
 	drv    *driver
-	// l0Devices are the devices of the driver, in the form the listen calls take.
-	l0Devices []*l0sysman.Device
+	// registeredEvents are the events registered on each device, indexed like drv.devices
+	registeredEvents []l0sysman.EventTypeFlags
 	// infoLogsEnabled tells whether the info log records of the driver are
 	// collected, read and listened for.
 	infoLogsEnabled bool
@@ -169,20 +169,15 @@ type driverEventListener struct {
 
 func newDriverEventListener(index int, drv *driver, cfg *Config, logger *zap.SugaredLogger,
 	telemetry *metadata.TelemetryBuilder, nextConsumer consumer.Logs) *driverEventListener {
-	l0Devices := make([]*l0sysman.Device, len(drv.devices))
-	for i, dev := range drv.devices {
-		l0Devices[i] = dev.Device
-	}
-
 	return &driverEventListener{
-		drvIdx:          index,
-		drv:             drv,
-		l0Devices:       l0Devices,
-		infoLogsEnabled: cfg.InfoLogs.Enabled && len(drv.infoLogs) > 0,
-		pendingRescans:  make([]deviceRescanRequest, len(drv.devices)),
-		consumer:        nextConsumer,
-		telemetry:       telemetry,
-		logger:          logger,
+		drvIdx:           index,
+		drv:              drv,
+		registeredEvents: make([]l0sysman.EventTypeFlags, len(drv.devices)),
+		infoLogsEnabled:  cfg.InfoLogs.Enabled && len(drv.infoLogs) > 0,
+		pendingRescans:   make([]deviceRescanRequest, len(drv.devices)),
+		consumer:         nextConsumer,
+		telemetry:        telemetry,
+		logger:           logger,
 	}
 }
 
@@ -203,14 +198,13 @@ func (l *driverEventListener) run(ctx context.Context) {
 		default:
 		}
 
-		hasDeviceEvents, deviceEvents, driverEvents, err := l.listen()
+		hasDeviceEvents, deviceEvents, driverEvents, err := l.listen(listenTimeout)
+		// The whole listen fails if the source of any registered event is unavailable
+		if isEventUnavailable(err) && l.dropUnavailableEvents() {
+			continue
+		}
 		// TODO: revisit error handling, bail out on all errors except perhaps
 		// RESULT_ERROR_DEVICE_LOST, rescan drivers and devices on some others(?)
-		//
-		// NOTE/TODO: listen may fail (RESULT_ERROR_DEPENDENCY_UNAVAILABLE)
-		// with insufficient capabilities (e.g. no NET_ADMIN on RAS events).
-		// Consider a fallback that polls what works and re-registers only that
-		// (might go to bindings).
 		if err != nil {
 			l.logger.Warnw("Event listening failed", zap.Error(err))
 			// Brief back-off to avoid flooding on persistent errors.
@@ -256,26 +250,171 @@ func (l *driverEventListener) registerDeviceEvents() {
 			continue
 		}
 		l.logger.Debugw("Registered Sysman device events", "eventsMask", eventsMask, "attributes", dev.attributes)
+		l.registeredEvents[i] = eventsMask
 		registered++
 	}
 	l.logger.Infow("Sysman devices registered for events", "registered", registered,
 		"enumerated", len(l.drv.devices), "driverIndex", l.drvIdx)
 }
 
+// dropUnavailableEvents probes which registered events can be listened for and
+// re-registers only those. If the driver-scoped CPER event is unavailable, info
+// log collection is disabled. Returns true if any device events were dropped or
+// info logs disabled, false otherwise or if probing failed for an unrelated reason.
+// NOTE: events consumed by the zero timeout probe listens are lost (some level
+// triggered events may be reported again).
+func (l *driverEventListener) dropUnavailableEvents() bool {
+	var all l0sysman.EventTypeFlags
+	for _, events := range l.registeredEvents {
+		all |= events
+	}
+	restore := func() {
+		// Best-effort rollback
+		if err := l.reregisterDeviceEvents(all); err != nil {
+			l.logger.Errorw("Restoring device event registrations failed", zap.Error(err),
+				"events", all, "driverIndex", l.drvIdx)
+		}
+	}
+
+	// Device events, one event type at a time on all the devices
+	var available l0sysman.EventTypeFlags
+	for _, flag := range all.Bits() {
+		f := l0sysman.EventTypeFlags(flag)
+		if err := l.reregisterDeviceEvents(f); err != nil {
+			l.logger.Warnw("Registering device event for probing failed, failed devices dropped from event listening",
+				zap.Error(err), "event", f, "driverIndex", l.drvIdx)
+		}
+		var err error
+		if devices, _ := l.listenDevices(); len(devices) > 0 {
+			_, _, err = l.drv.EventListenEx(0, devices)
+		}
+		if err = listenErr(err); err == nil {
+			available |= f
+		} else if !isEventUnavailable(err) {
+			// Unrelated failure, restore the registrations and let the caller handle it
+			l.logger.Warnw("Probing device event availability failed", zap.Error(err),
+				"event", f, "driverIndex", l.drvIdx)
+			restore()
+			return false
+		}
+	}
+	if err := l.reregisterDeviceEvents(available); err != nil {
+		l.logger.Warnw("Registering available device events failed, failed devices dropped from event listening",
+			zap.Error(err), "events", available, "driverIndex", l.drvIdx)
+	}
+	for i := range l.registeredEvents {
+		l.registeredEvents[i] &= available
+	}
+	dropped := all &^ available
+	if dropped != 0 {
+		l.logger.Errorw("Listening for some device events failed, unavailable events unregistered",
+			"unregisteredEvents", dropped, "driverIndex", l.drvIdx)
+	}
+
+	// Driver events which are currently tied to l.infoLogsEnabled
+	if !l.infoLogsEnabled {
+		return dropped != 0
+	}
+	_, _, _, err := l.listen(0)
+	if err == nil {
+		return dropped != 0
+	}
+	if !isEventUnavailable(err) {
+		// Unrelated failure, keep info logs enabled and let the caller handle it
+		l.logger.Warnw("Probing CPER data available event failed", zap.Error(err), "driverIndex", l.drvIdx)
+		return dropped != 0
+	}
+	l.logger.Errorw("Listening for the CPER data available event failed, info log records not collected",
+		"infoLogAPI", l.drv.infoLogAPI, "driverIndex", l.drvIdx)
+	// NOTE: no need to unregister, EventListenEx in listen() ignores the driver events
+	l.infoLogsEnabled = false
+	l.stopInfoLogCollection()
+	return true
+}
+
+// isEventUnavailable tells whether a listen error may be caused by some of the registered events.
+func isEventUnavailable(err error) bool {
+	return errors.Is(err, core.RESULT_ERROR_DEPENDENCY_UNAVAILABLE) ||
+		errors.Is(err, core.RESULT_ERROR_INSUFFICIENT_PERMISSIONS)
+}
+
+// listenErr returns the error of an event listen call. Treats RESULT_NOT_READY
+// as success as the spec allows listen(s) a to return it on timeout.
+func listenErr(err error) error {
+	if errors.Is(err, core.RESULT_NOT_READY) {
+		return nil
+	}
+	return err
+}
+
+// reregisterDeviceEvents replaces the registered events of every device with
+// the given subset of them. Devices without registered events are skipped.
+// A failing device gets its registered events cleared, which drops it from
+// further re-registering and from listening.
+func (l *driverEventListener) reregisterDeviceEvents(subset l0sysman.EventTypeFlags) error {
+	var errs []error
+	for i, dev := range l.drv.devices {
+		// Nothing registered (initial registration failed or device dropped)
+		if l.registeredEvents[i] == 0 {
+			continue
+		}
+		// Registering zero events unregisters all
+		_, err := dev.EventRegister(0)
+		if events := l.registeredEvents[i] & subset; err == nil && events != 0 {
+			_, err = dev.EventRegister(events)
+		}
+		if err != nil {
+			l.registeredEvents[i] = 0
+			errs = append(errs, fmt.Errorf("device %d: %w", i+1, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// listenDevices returns the devices (and their indices in drv.devices) that
+// have registered events.
+func (l *driverEventListener) listenDevices() ([]*l0sysman.Device, []int) {
+	var devices []*l0sysman.Device
+	var indices []int
+	for i, events := range l.registeredEvents {
+		if events != 0 {
+			devices = append(devices, l.drv.devices[i].Device)
+			indices = append(indices, i)
+		}
+	}
+	return devices, indices
+}
+
 // TODO: return deviceCount instead of hasDeviceEvents once the experimental API is dropped
-func (l *driverEventListener) listen() (hasDeviceEvents bool, deviceEvents []l0sysman.EventTypeFlags,
-	driverEvents l0sysman.EventTypeFlags, err error) {
+func (l *driverEventListener) listen(timeout time.Duration) (hasDeviceEvents bool,
+	deviceEvents []l0sysman.EventTypeFlags, driverEvents l0sysman.EventTypeFlags, err error) {
+	devices, indices := l.listenDevices()
+	// Maps the results back to drv.devices indices
+	toDeviceEvents := func(events []l0sysman.EventTypeFlags) []l0sysman.EventTypeFlags {
+		deviceEvents := make([]l0sysman.EventTypeFlags, len(l.drv.devices))
+		for i, flags := range events {
+			deviceEvents[indices[i]] = flags
+		}
+		return deviceEvents
+	}
+
 	if l.infoLogsEnabled {
 		switch l.drv.infoLogAPI {
 		case infoLogAPIStable:
-			deviceCount, deviceEvents, driverEvents, err := l.drv.EventListenExt(listenTimeout, l.l0Devices)
-			return deviceCount != 0, deviceEvents, driverEvents, err
+			deviceCount, events, driverEvents, err := l.drv.EventListenExt(timeout, devices)
+			return deviceCount != 0, toDeviceEvents(events), driverEvents, listenErr(err)
 		case infoLogAPIIntelExp:
-			return l.drv.EventListenExp(listenTimeout, l.l0Devices)
+			hasDeviceEvents, events, driverEvents, err := l.drv.EventListenExp(timeout, devices)
+			return hasDeviceEvents, toDeviceEvents(events), driverEvents, listenErr(err)
 		}
 	}
-	deviceCount, deviceEvents, err := l.drv.EventListenEx(listenTimeout, l.l0Devices)
-	return deviceCount != 0, deviceEvents, 0, err
+	if len(devices) == 0 {
+		// Nothing to listen for
+		time.Sleep(timeout)
+		return false, nil, 0, nil
+	}
+	deviceCount, events, err := l.drv.EventListenEx(timeout, devices)
+	return deviceCount != 0, toDeviceEvents(events), 0, listenErr(err)
 }
 
 // emitDeviceEvents emits the given device events of the driver as logs.
@@ -357,6 +496,7 @@ func appendDeviceEventLogs(sl plog.ScopeLogs, dev *device, flags l0sysman.EventT
 		lrAttrs.PutStr("hw.id", attrs.HwID)
 		lrAttrs.PutStr("hw.name", attrs.HwName)
 		lrAttrs.PutStr("hw.model", attrs.HwModel)
+		lrAttrs.PutStr("hw.serial_number", attrs.HwSerialNumber)
 		lrAttrs.PutStr("pci.bdf", attrs.PciBDF)
 		lrAttrs.PutStr("pci.device_id", attrs.PciDeviceID)
 		lrAttrs.PutStr("pci.vendor_id", attrs.PciVendorID)

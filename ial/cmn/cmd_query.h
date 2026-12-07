@@ -6,6 +6,7 @@
 #ifndef _CMD_QUERY_H
 #define _CMD_QUERY_H
 
+#include "requirements.h"
 #include "cmd_ps.h"
 #include "cmds.h"
 #include "metrics_registry.h"
@@ -32,15 +33,6 @@ inline constexpr std::string_view LOG_BANNER = "==============XPU-SMI LOG=======
 
 /// The result of each getter that produced no value, by field name.
 using MetricFailures = std::unordered_map<std::string_view, ze_result_t>;
-
-/** What reading a row's value can need beyond what any caller has. */
-enum class Requirement : uint8_t
-{
-	None,
-	SysAdmin,  ///< CAP_SYS_ADMIN: PCI configuration space past its first 64 bytes
-	Perfmon,   ///< CAP_PERFMON: the engine busyness counters
-	MeiDevice, ///< Read-write access to the device's MEI node, for the GSC firmware
-};
 
 /// What the caller lacks for a requirement, as "requires ...", or nothing when it is met.
 using AccessCheck = std::function<std::optional<std::string>(Requirement)>;
@@ -203,8 +195,8 @@ void renderNode(const QueryNode &node, std::size_t depth, std::string &out);
 										const MetricValues &metricValues, const QueryStaticProps &staticProps,
 										std::span<const psInfo> procs, const RowNotes &notes = {});
 
-/// A device in survivability mode: only its state and the way to recover it.
-[[nodiscard]] QueryNode survivabilityNode(std::string_view bdf);
+/// A device listed for its state, e.g. survivability mode: only that state and the way to recover from it.
+[[nodiscard]] QueryNode deviceStateNode(std::string_view bdf, std::string_view state, std::string_view recoveryAction);
 
 } // namespace query
 
@@ -244,7 +236,7 @@ public:
 	[[nodiscard]] static std::variant<QueryOptions, int> parseOptions(arg_struct *args);
 
 protected:
-	[[nodiscard]] DriverMode driverMode(std::span<char *const> cmdArgs) const override;
+	[[nodiscard]] CommandPlan needs(std::span<char *const> cmdArgs) const override;
 };
 
 #endif // _CMD_QUERY_H

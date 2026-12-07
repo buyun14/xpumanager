@@ -8,9 +8,12 @@
 #include "logger.h"
 #include "oem_vrsync.h"
 #include "pldm.h"
+#include "pldm_constants.h"
+#include "pldm_platform.h"
 #include <chrono>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 // debug.h (through pldm.h) defines INFO for logging, and doctest defines its own INFO(expr); the tests
@@ -34,7 +37,12 @@ struct Card
 	pldm card;
 
 private:
-	explicit Card(std::unique_ptr<AmcSimulator> sim) : amc(sim.get()), card(std::move(sim), "0000:03:00.0") {}
+	explicit Card(std::unique_ptr<AmcSimulator> sim) : amc(sim.get()), card(std::move(sim), "0000:03:00.0")
+	{
+		// amclib's card lease starts this when it locks the bus; requests are refused without it
+		card.mLeaseLimits.start();
+		amcCollisionBudget().reset();
+	}
 };
 
 /**
@@ -363,16 +371,94 @@ TEST_CASE("A request that got no response does not hand its Instance ID to the n
 	CHECK((c.amc->requests()[1 + PLDM_PN1_RETRIES].hdr & 0x1F) != lostId);
 }
 
-TEST_CASE("PLDM Instance IDs cover 0 to 31 and wrap around")
+TEST_CASE("PLDM Instance IDs cover 0 to 31 and wrap around, from a random first one")
 {
 	Card c;
 	for (int i = 0; i < 40; i++) {
 		REQUIRE(c.card.oemVrsyncCmd(PLDM_OEM_VR_SYNC_PAUSE) == PLDM_SUCCESS);
 	}
 	REQUIRE(c.amc->requests().size() == 40);
+	const size_t first = c.amc->requests()[0].hdr & 0x1F;
 	for (size_t i = 0; i < 40; i++) {
-		CHECK((c.amc->requests()[i].hdr & 0x1F) == i % 32);
+		CHECK((c.amc->requests()[i].hdr & 0x1F) == (first + i) % 32);
 	}
+}
+
+TEST_CASE("Two cards do not number their requests the same")
+{
+	// Each pool starts at a random Instance ID; with 32 values, 8 cards starting alike is a 1 in 32^7 chance
+	std::vector<std::unique_ptr<Card>> cards;
+	for (int i = 0; i < 8; i++) {
+		cards.push_back(std::make_unique<Card>());
+		REQUIRE(cards.back()->card.oemVrsyncCmd(PLDM_OEM_VR_SYNC_PAUSE) == PLDM_SUCCESS);
+	}
+	bool differ = false;
+	for (const auto &c : cards) {
+		differ = differ || (c->amc->requests()[0].hdr & 0x1F) != (cards[0]->amc->requests()[0].hdr & 0x1F);
+	}
+	CHECK(differ);
+}
+
+TEST_CASE("A response to another process's request makes the request go again after a short random pause")
+{
+	Card c;
+	c.amc->collideNext(MCTP_CONTROL, MCTP_GET_VERSION, 1);
+	c.amc->collideNext(PLDM_OVER_MCTP, PLDM_GETTYPES, 1);
+	REQUIRE(c.card.initialize() == PLDM_SUCCESS);
+
+	REQUIRE(c.amc->count(MCTP_CONTROL, MCTP_GET_VERSION) == 2);
+	CHECK(c.amc->requests()[0].hdr == c.amc->requests()[1].hdr); // the same request, sent again
+	// The foreign-reply wait plus at most the first pause: well before MT2, the wait without a collision
+	CHECK(msBetweenFirstTwo(*c.amc, MCTP_CONTROL, MCTP_GET_VERSION) < MCTP_MT2_MS);
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_GETTYPES) == 2);
+	CHECK(c.card.mLeaseLimits.collided());
+	CHECK(amcCollisionBudget().left() < AMC_COLLISION_BUDGET);
+}
+
+TEST_CASE("While another process uses the AMC, a request without a response goes again after a short wait")
+{
+	Card c;
+	// A collision earlier in this budget window
+	std::ignore = amcCollisionBudget().take(std::chrono::milliseconds{100}, std::chrono::milliseconds{0});
+	c.amc->dropNext(MCTP_CONTROL, MCTP_GET_VERSION, 1);
+	REQUIRE(c.card.initialize() == PLDM_SUCCESS);
+	REQUIRE(c.amc->count(MCTP_CONTROL, MCTP_GET_VERSION) == 2);
+	CHECK(msBetweenFirstTwo(*c.amc, MCTP_CONTROL, MCTP_GET_VERSION) < MCTP_MT2_MS);
+	CHECK(c.card.mLeaseLimits.collided());
+}
+
+TEST_CASE("Once the process's collision budget is spent, a collided request is not sent again")
+{
+	Card c;
+	std::ignore = amcCollisionBudget().take(AMC_COLLISION_BUDGET, std::chrono::milliseconds{0});
+	c.amc->collideNext(MCTP_CONTROL, MCTP_GET_VERSION, 1);
+	const auto start = Clock::now();
+	CHECK(c.card.initialize() == PLDM_ERROR);
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+	CHECK(c.amc->count(MCTP_CONTROL, MCTP_GET_VERSION) == 1);
+	CHECK(ms < MCTP_MT2_MS);
+}
+
+TEST_CASE("A request that keeps colliding stops within its pause budget")
+{
+	Card c;
+	c.amc->collideNext(MCTP_CONTROL, MCTP_GET_VERSION, 100);
+	const auto start = Clock::now();
+	CHECK(c.card.initialize() == PLDM_ERROR);
+	const auto elapsed = Clock::now() - start;
+	CHECK(c.amc->count(MCTP_CONTROL, MCTP_GET_VERSION) <= AMC_TRANSIENT_ATTEMPTS);
+	// The pauses, plus each try's wait while the AMC is contended
+	CHECK(elapsed < AMC_EXCHANGE_RETRY_BUDGET + AMC_TRANSIENT_ATTEMPTS * AMC_CONTENDED_WAIT + std::chrono::seconds{1});
+}
+
+TEST_CASE("No request is sent while no lease holds the card's bus")
+{
+	Card c;
+	c.card.mLeaseLimits.stop();
+	char serial[16] = {};
+	size_t len = sizeof(serial);
+	CHECK(c.card.getFruSerialNum(serial, len) == PLDM_ERROR);
+	CHECK(c.amc->requests().empty());
 }
 
 TEST_CASE("After closeAmcInterface() the bus is closed, a second close is harmless, and nothing more is sent")
@@ -400,4 +486,200 @@ TEST_CASE("While a reply is half received, the next packet is polled every MCTP_
 	// Two requests, a few 100 ms polls, and about 50 / MCTP_ASSEMBLY_POLL_MS reads while each second
 	// packet is held back. Reading without the poll interval would take thousands.
 	CHECK(c.amc->reads() < 40);
+}
+
+namespace {
+
+/**
+ * @brief A DSP0248 Numeric Sensor PDR for a uint8 sensor read as raw * 1.0 + 0
+ */
+std::vector<uint8_t> makeNumericSensorPdr(uint32_t recordHandle, uint16_t sensorId, sensorUnits unit)
+{
+	pldmNumericSensorValuePdr pdr = {};
+	pdr.hdr.recordHandle = recordHandle;
+	pdr.hdr.version = 1;
+	pdr.hdr.type = PLDM_NUMERIC_SENSOR_PDR;
+	pdr.hdr.dataLength = static_cast<uint16_t>(sizeof(pdr) - sizeof(pdr.hdr));
+	pdr.sensorId = sensorId;
+	pdr.baseUnit = unit;
+	pdr.sensorDataSize = PLDM_SENSOR_DATA_SIZE_UINT8;
+	pdr.resolution = 1.0f;
+	const auto *p = reinterpret_cast<const uint8_t *>(&pdr);
+	return {p, p + sizeof(pdr)};
+}
+
+/**
+ * @brief A DSP0248 PDR of a type other than Numeric Sensor, with only a common header and a few data bytes
+ */
+std::vector<uint8_t> makeOtherPdr(uint32_t recordHandle)
+{
+	pdrPayloadHeader hdr = {};
+	hdr.recordHandle = recordHandle;
+	hdr.version = 1;
+	hdr.type = PLDM_TERMINUS_LOCATOR_PDR;
+	hdr.dataLength = 4;
+	const auto *p = reinterpret_cast<const uint8_t *>(&hdr);
+	std::vector<uint8_t> pdr(p, p + sizeof(hdr));
+	pdr.insert(pdr.end(), hdr.dataLength, 0);
+	return pdr;
+}
+
+/**
+ * @brief A card whose AMC serves a five-PDR repository: one other PDR, then sensors 1, 2, 3 and 85
+ */
+struct SensorCard : Card
+{
+	SensorCard()
+	{
+		amc->setPdrs({makeOtherPdr(1), makeNumericSensorPdr(2, 1, PLDM_UNIT_DEGREES_C),
+					  makeNumericSensorPdr(3, 2, PLDM_UNIT_DEGREES_C), makeNumericSensorPdr(4, 3, PLDM_UNIT_WATTS),
+					  makeNumericSensorPdr(5, 85, PLDM_UNIT_WATTS)});
+		amc->setSensorReading(1, 27);
+		amc->setSensorReading(2, 26);
+		amc->setSensorReading(3, 12);
+		amc->setSensorReading(85, 40);
+	}
+};
+
+} // namespace
+
+TEST_CASE("A sensor read by ID stops fetching PDRs once its own PDR has arrived")
+{
+	SensorCard c;
+	REQUIRE(c.card.getSensorInfoById(1) == PLDM_SUCCESS);
+	CHECK(c.amc->problems().empty());
+
+	// Sensor 1 is the second PDR, so the other three are never fetched
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_GET_PDR_REPOSITORY_INFO) == 1);
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_GET_PDR) == 2);
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_GET_SENSOR_READING) == 1);
+
+	const auto &list = c.card.getSensorInfoList();
+	REQUIRE(list.size() == 1);
+	CHECK(list[0].sensorId == 1);
+	CHECK(list[0].unit == PLDM_UNIT_DEGREES_C);
+	CHECK(list[0].reading == doctest::Approx(27.0));
+}
+
+TEST_CASE("A sensor whose PDR is the last one is read after fetching the whole repository")
+{
+	SensorCard c;
+	REQUIRE(c.card.getSensorInfoById(85) == PLDM_SUCCESS);
+
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_GET_PDR) == 5);
+	const auto &list = c.card.getSensorInfoList();
+	REQUIRE(list.size() == 1);
+	CHECK(list[0].sensorId == 85);
+	CHECK(list[0].unit == PLDM_UNIT_WATTS);
+	CHECK(list[0].reading == doctest::Approx(40.0));
+}
+
+TEST_CASE("A sensor ID with no PDR fails after the whole repository, without asking for a reading")
+{
+	SensorCard c;
+	CHECK(c.card.getSensorInfoById(9999) == PLDM_ERROR);
+
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_GET_PDR) == 5);
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_GET_SENSOR_READING) == 0);
+	CHECK(c.card.getSensorInfoList().empty());
+}
+
+TEST_CASE("PDR fetching stops at the PDR that reports no next record, even if more records were reported")
+{
+	SensorCard c;
+	c.amc->setPdrs({makeOtherPdr(1), makeNumericSensorPdr(2, 1, PLDM_UNIT_DEGREES_C), makeOtherPdr(3)}, 10);
+	CHECK(c.card.getSensorInfoById(9999) == PLDM_ERROR);
+
+	// GetPDRRepositoryInfo reports 10 records, but the third has no next record handle (DSP0248)
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_GET_PDR) == 3);
+	CHECK(c.amc->problems().empty());
+}
+
+TEST_CASE("Sensors read by unit still fetch every PDR")
+{
+	SensorCard c;
+	REQUIRE(c.card.getSensorInfoByUnit(PLDM_UNIT_WATTS) == PLDM_SUCCESS);
+
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_GET_PDR) == 5);
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_GET_SENSOR_READING) == 2);
+	const auto &list = c.card.getSensorInfoList();
+	REQUIRE(list.size() == 2);
+	CHECK(list[0].sensorId == 3);
+	CHECK(list[1].sensorId == 85);
+}
+
+namespace {
+
+/**
+ * @brief A DSP0248 File Descriptor PDR with an empty file name
+ */
+std::vector<uint8_t> makeFileDescriptorPdr(uint32_t recordHandle, uint16_t fileIdentifier)
+{
+	pldmFileDescriptorPdr pdr = {};
+	pdr.hdr.recordHandle = recordHandle;
+	pdr.hdr.version = 1;
+	pdr.hdr.type = PLDM_FILE_DESCRIPTOR_PDR;
+	pdr.hdr.dataLength = static_cast<uint16_t>(sizeof(pdr) - 1 - sizeof(pdr.hdr));
+	pdr.fileIdentifier = fileIdentifier;
+	pdr.fileMaximumSize = 1024;
+	const auto *p = reinterpret_cast<const uint8_t *>(&pdr);
+	return {p, p + sizeof(pdr) - 1};
+}
+
+/**
+ * @brief A card whose AMC serves one other PDR, file 1, a sensor and file 2
+ */
+struct FileCard : Card
+{
+	FileCard()
+	{
+		amc->setPdrs({makeOtherPdr(1), makeFileDescriptorPdr(2, 1), makeNumericSensorPdr(3, 1, PLDM_UNIT_DEGREES_C),
+					  makeFileDescriptorPdr(4, 2)});
+	}
+};
+
+} // namespace
+
+TEST_CASE("A file read stops fetching PDRs once its own file descriptor PDR has arrived")
+{
+	FileCard c;
+	std::vector<uint8_t> data;
+	c.card.getFile(1, data); // the simulator does not serve file transfers, only how far PDRs were fetched matters
+
+	// File 1 is the second PDR, so the other two are never fetched, and the transfer is started
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_GET_PDR_REPOSITORY_INFO) == 1);
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_GET_PDR) == 2);
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_NEGOTIATE_TRANSFER_PARAMETERS) == 1);
+}
+
+TEST_CASE("A file whose PDR is the last one is found after fetching the whole repository")
+{
+	FileCard c;
+	std::vector<uint8_t> data;
+	c.card.getFile(2, data);
+
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_GET_PDR) == 4);
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_NEGOTIATE_TRANSFER_PARAMETERS) == 1);
+}
+
+TEST_CASE("A file identifier with no PDR fails after the whole repository, without starting a transfer")
+{
+	FileCard c;
+	std::vector<uint8_t> data;
+	CHECK(c.card.getFile(9999, data) == PLDM_ERROR);
+
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_GET_PDR) == 4);
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_NEGOTIATE_TRANSFER_PARAMETERS) == 0);
+	CHECK(c.amc->problems().empty());
+}
+
+TEST_CASE("A sensor ID equal to a file identifier does not stop a file read early")
+{
+	FileCard c;
+	c.amc->setPdrs({makeNumericSensorPdr(1, 2, PLDM_UNIT_DEGREES_C), makeFileDescriptorPdr(2, 2)});
+	std::vector<uint8_t> data;
+	c.card.getFile(2, data);
+
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_GET_PDR) == 2);
+	CHECK(c.amc->count(PLDM_OVER_MCTP, PLDM_NEGOTIATE_TRANSFER_PARAMETERS) == 1);
 }

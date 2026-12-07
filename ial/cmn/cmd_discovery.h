@@ -13,10 +13,8 @@
 #include <map>
 #include <string_view>
 
-inline constexpr char DEVICE_STATE_SURV_MODE[] = "survivability mode";
-inline constexpr char DEVICE_STATE_NORMAL[] = "normal";
-// Shown for properties whose only data source is restricted to privileged users
-inline constexpr char NA_REQUIRES_ROOT[] = "N/A (Requires Root)";
+/// Why a value only root can read is absent; see absent().
+inline constexpr std::string_view REQUIRES_ROOT = "Requires Root";
 
 /**
  * @brief Discovery-specific text printer that formats discovery output as human-readable text
@@ -76,7 +74,6 @@ enum discDumpType
 	DUMP_PHYSICALEUSIMDWIDTH,
 	DUMP_MAXCOMMANDQUEUEPRIORITY,
 	DUMP_MAXHARDWARECONTEXTS,
-	DUMP_MAXMEMALLOCSIZE,
 	DUMP_MEMORYFREESIZE,
 	DUMP_MEMORYECCSTATE,
 	DUMP_KERNELVERSION,
@@ -86,8 +83,6 @@ enum discDumpType
 	DUMP_PCIEMAXBANDWIDTH,
 	DUMP_AMCFIRMWARENAME,
 	DUMP_AMCFIRMWAREVERSION,
-	DUMP_GFXPSCBINFIRMWARENAME,
-	DUMP_GFXPSCBINFIRMWAREVERSION,
 	DUMP_OPROMCODEFIRMWARENAME,
 	DUMP_OPROMCODEFIRMWAREVERSION,
 	DUMP_OPROMDATAFIRMWARENAME,
@@ -97,6 +92,7 @@ enum discDumpType
 	DUMP_MEMORYVENDOR,
 	DUMP_KERNELDRIVERVERSION,
 	DUMP_TDP,
+	DUMP_AMC_FIRMWARE_SVN_STATE,
 	TOTAL_DISC_DUMPS
 };
 
@@ -159,7 +155,6 @@ public:
 	ze_result_t physicalEUSimdWidth(devInfo *d, std::string *outputLine);
 	ze_result_t maxCommandQueuePriority(devInfo *d, std::string *outputLine);
 	ze_result_t maxHardwareContexts(devInfo *d, std::string *outputLine);
-	ze_result_t maxMemAllocSize(devInfo *d, std::string *outputLine);
 	ze_result_t memoryFreeSize(devInfo *d, std::string *outputLine);
 	ze_result_t memoryEccState(devInfo *d, std::string *outputLine);
 	ze_result_t kernelVersion(devInfo *d, std::string *outputLine);
@@ -170,8 +165,7 @@ public:
 	ze_result_t pcieMaxBandwidth(devInfo *d, std::string *outputLine);
 	ze_result_t amcFirmwareName(devInfo *d, std::string *outputLine);
 	ze_result_t amcFirmwareVersion(devInfo *d, std::string *outputLine);
-	ze_result_t gfxPscBinFirmwareName(devInfo *d, std::string *outputLine);
-	ze_result_t gfxPscBinFirmwareVersion(devInfo *d, std::string *outputLine);
+	ze_result_t amcSvnStatus(devInfo *d, std::string *outputLine);
 	ze_result_t opromCodeFirmwareName(devInfo *d, std::string *outputLine);
 	ze_result_t opromCodeFirmwareVersion(devInfo *d, std::string *outputLine);
 	ze_result_t opromDataFirmwareName(devInfo *d, std::string *outputLine);
@@ -184,7 +178,18 @@ public:
 
 	std::unique_ptr<nlohmann::ordered_json> printDeviceDetail(devInfo *device, devFuncType funcType);
 
+	/**
+	 * @brief Runs one property getter; a value the run has no source for reads as absent, with its reason.
+	 *
+	 * See the definition for the contract.
+	 */
+	ze_result_t readProperty(ze_result_t (cmdDiscovery::*getter)(devInfo *, std::string *), devInfo *d,
+							 std::string *outputLine);
+
 	int run(arg_struct *args);
+
+protected:
+	[[nodiscard]] CommandPlan needs(std::span<char *const> cmdArgs) const override;
 };
 
 using discoveryHeadingFunc = ze_result_t (cmdDiscovery::*)(nlohmann::ordered_json *headingJson);

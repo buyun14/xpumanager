@@ -7,8 +7,10 @@
 #ifndef METRICS_REGISTRY_H
 #define METRICS_REGISTRY_H
 
+#include "absent.h"
 #include "device.h"
 #include "proc_fdinfo.h"
+#include "utility/bitmask_enum.h"
 #include "ze_api.h"
 #include <enginegroup.h>
 #include <cstddef>
@@ -19,6 +21,7 @@
 #include <functional>
 #include <map>
 #include <future>
+#include <memory>
 #include <metric.h>
 #include <optional>
 #include <ras.h>
@@ -57,32 +60,7 @@ template <typename Enum> [[nodiscard]] constexpr auto toUnderlying(Enum e) noexc
 	return s.substr(first, last - first + 1);
 }
 
-/** Opt-in trait: specialize to `true` to pick up the bitwise operators below for an enum. */
-template <typename Enum> inline constexpr bool IS_BITMASK_ENUM = false;
-
 } // namespace detail
-
-/**
- * Enum types that opt into @ref detail::IS_BITMASK_ENUM get `operator|`, `operator&`, and
- * `hasFlag` for free. Kept as an explicit opt-in (rather than a bare unconstrained template)
- * so unrelated enum classes such as @ref MetricSource never silently gain bitwise operators.
- */
-template <typename Enum>
-concept BitmaskEnum = detail::IS_BITMASK_ENUM<Enum>;
-
-template <BitmaskEnum Enum> [[nodiscard]] constexpr Enum operator|(Enum a, Enum b) noexcept
-{
-	// NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): BitmaskEnum types are bitmasks.
-	return static_cast<Enum>(detail::toUnderlying(a) | detail::toUnderlying(b));
-}
-template <BitmaskEnum Enum> [[nodiscard]] constexpr Enum operator&(Enum a, Enum b) noexcept
-{
-	return static_cast<Enum>(detail::toUnderlying(a) & detail::toUnderlying(b));
-}
-template <BitmaskEnum Enum> [[nodiscard]] constexpr bool hasFlag(Enum field, Enum mask) noexcept
-{
-	return (field & mask) != Enum::NONE;
-}
 
 // ── MetricGroup: display-section bitmask (-d style) ─────────────────────────────
 
@@ -97,7 +75,7 @@ enum class MetricGroup : uint32_t
 	POWER = 1U << 4,			 /**< power.draw, energy.consumed */
 	CLOCK = 1U << 5,			 /**< clocks.current.graphics/memory */
 	PCI = 1U << 6,				 /**< pci.*, pcie.link.*, pcie.tx/rx.throughput, pcie.replay */
-	ECC = 1U << 7,				 /**< ecc.mode.current, ecc.errors.corrected/uncorrected; not in the registry */
+	ECC = 1U << 7,				 /**< ecc.mode.current, ecc.errors.corrected/uncorrected */
 	EU_ARRAY = 1U << 8,			 /**< eu.active/stall/idle (Intel Xe-only) */
 	FAN = 1U << 9,				 /**< fan.speed */
 	PERFORMANCE = 1U << 10,		 /**< clocks.event_reasons.*: why the GPU clock is held back */
@@ -106,11 +84,9 @@ enum class MetricGroup : uint32_t
 	ALL = ~0U,
 };
 
-namespace detail {
-template <> inline constexpr bool IS_BITMASK_ENUM<MetricGroup> = true;
-} // namespace detail
+consteval bool enableBitmaskOperators(MetricGroup) { return true; }
 
-[[nodiscard]] constexpr bool hasGroup(MetricGroup field, MetricGroup mask) noexcept { return hasFlag(field, mask); }
+[[nodiscard]] constexpr bool hasGroup(MetricGroup field, MetricGroup mask) noexcept { return hasAny(field, mask); }
 
 // ── MetricSource ───────────────────────────────────────────────────────────────
 
@@ -144,11 +120,9 @@ enum class MetricInput : uint32_t
 	ALL = ~0U,
 };
 
-namespace detail {
-template <> inline constexpr bool IS_BITMASK_ENUM<MetricInput> = true;
-} // namespace detail
+consteval bool enableBitmaskOperators(MetricInput) { return true; }
 
-[[nodiscard]] constexpr bool hasInput(MetricInput field, MetricInput mask) noexcept { return hasFlag(field, mask); }
+[[nodiscard]] constexpr bool hasInput(MetricInput field, MetricInput mask) noexcept { return hasAny(field, mask); }
 
 // ── MetricCache: one set of before/after delta samples per device per tick ────
 //
@@ -449,11 +423,15 @@ void populateMetricCacheEnd(devInfo &dev, MetricCache &cache, const fdinfo::Devi
  * per time point: pass it as @c fdinfoNow to @ref populateMetricCacheBegin,
  * @ref populateMetricCacheEnd and @ref populateMetricCacheContinuous.
  *
+ * Registers this process as a DRM client of each of @p devices first, so an idle GPU is counted
+ * at 0 % in this snapshot rather than missing from it.
+ *
+ * @param[in] devices What the sample covers.
  * @param[in] inputs  What the sample reads; see @ref inputsOf.
  * @retval snapshots  @p inputs includes @c MetricInput::FDINFO
  * @retval empty      it does not, so /proc is not walked
  */
-[[nodiscard]] fdinfo::DeviceSnapshots captureFdinfo(MetricInput inputs);
+[[nodiscard]] fdinfo::DeviceSnapshots captureFdinfo(std::span<const devInfo> devices, MetricInput inputs);
 
 /**
  * Whether the memory read or write bandwidth of @p first is more than
@@ -487,7 +465,6 @@ void discardMemBandwidthSpike(std::span<devInfo> devices, std::span<MetricCache>
 using MetricValue = std::string;
 
 // ── QueryMetric ────────────────────────────────────────────────────────────────
-
 struct QueryMetric
 {
 	std::string_view name; /**< xpu-smi query field name, e.g. "temperature.gpu" */
@@ -515,6 +492,11 @@ struct QueryMetric
 	 * device runs, and is safe to run on its own thread alongside the device's other getters.
 	 */
 	bool readsFirmware = false;
+	/**
+	 * The getter reads properties only the compute runtime's core API reports. They need no
+	 * engine, so the query brings the runtime up without engines (DriverMode::NoEngines).
+	 */
+	bool readsCoreApi = false;
 	ze_result_t (*getter)(devInfo &d, MetricValue &out, const MetricCache &cache);
 };
 
@@ -570,6 +552,7 @@ inline constexpr auto GROUP_TABLE = std::to_array<MetricGroupEntry>({
 	{"POWER", "p", MetricGroup::POWER},				/**< "p" shared with TEMPERATURE */
 	{"CLOCK", "c", MetricGroup::CLOCK},
 	{"PCI", "t", MetricGroup::PCI},
+	{"ECC", "e", MetricGroup::ECC},
 	{"EU_ARRAY", "x", MetricGroup::EU_ARRAY},
 	{"FAN", "f", MetricGroup::FAN},
 	{"COMPUTE", "", MetricGroup::COMPUTE},
@@ -593,7 +576,7 @@ inline constexpr auto GROUP_TABLE = std::to_array<MetricGroupEntry>({
  *
  * @note The shortcut @c "p" matches both @c POWER and @c TEMPERATURE in one token.
  *
- * @param sv  Comma-separated token list, e.g. @c "MEMORY,u" or @c "power, FAN".
+ * @param sv  Comma-separated token list, e.g. @c "MEMORY,u" or @c "power, ECC".
  * @return    Bitmask of all matched MetricGroup values, or @c MetricGroup::NONE if
  *            no token matched.
  */
@@ -803,7 +786,9 @@ void emitMetrics(Output &output, std::span<const QueryMetric *> fields, std::spa
 		output.onBeginDevice(devices[i]);
 		for (const QueryMetric *f : fields) {
 			std::string val{"N/A"};
-			if (f->getter(devices[i], val, caches[i]) != ZE_RESULT_SUCCESS) {
+			if (const ze_result_t result = f->getter(devices[i], val, caches[i]); result != ZE_RESULT_SUCCESS) {
+				// Field output shows plain N/A; withheldByZeInit() records why for the run's notice.
+				static_cast<void>(withheldByZeInit(result));
 				val = "N/A";
 			}
 			// Identity getters query firmware per device and take seconds each on some cards,
@@ -848,12 +833,12 @@ void runMetrics(Output &output, std::span<const QueryMetric *> fields, std::span
 	std::vector<MetricCache> caches(devices.size());
 	if (inputs != MetricInput::NONE) {
 		const auto deadline = std::chrono::steady_clock::now() + detail::SAMPLE_WINDOW;
-		const fdinfo::DeviceSnapshots fdBefore = captureFdinfo(inputs);
+		const fdinfo::DeviceSnapshots fdBefore = captureFdinfo(devices, inputs);
 		for (std::size_t i = 0; i < devices.size(); ++i) {
 			caches[i] = populateMetricCacheBegin(devices[i], inputs, &fdBefore);
 		}
 		xpum::watchdog::sleepUntil(deadline);
-		const fdinfo::DeviceSnapshots fdAfter = captureFdinfo(inputs);
+		const fdinfo::DeviceSnapshots fdAfter = captureFdinfo(devices, inputs);
 		for (std::size_t i = 0; i < devices.size(); ++i) {
 			populateMetricCacheEnd(devices[i], caches[i], &fdAfter);
 		}

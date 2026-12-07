@@ -13,6 +13,7 @@
 #include "device.h"
 #include "firmware.h"
 #include "utility/scope_exit.h"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <igsc_lib.h>
@@ -36,6 +37,7 @@ struct MockState
 {
 	ze_result_t enumResult = ZE_RESULT_SUCCESS;	 // result of zesDeviceEnumFirmwares
 	std::vector<std::string> names;				 // firmware names Sysman lists, in enumeration order
+	std::vector<size_t> unreadable;				 // positions in names whose properties query fails
 	std::string meiPath = MEI_DEVICE_PATH;		 // GSC MEI node that IGSC finds for the GPU, empty for none
 	bool meiListed = false;						 // the IGSC iterator has returned meiPath
 	int meiListings = 0;						 // IGSC device iterations started
@@ -152,7 +154,8 @@ extern "C" ze_result_t __wrap_zesDeviceEnumFirmwares(zes_device_handle_t, uint32
  *
  * @param [in] hFirmware Handle returned by the enumeration mock
  * @param [out] pProperties Properties with the firmware's name and a fixed version
- * @return ze_result_t ZE_RESULT_SUCCESS, or an error for a handle the enumeration mock did not return
+ * @return ze_result_t ZE_RESULT_SUCCESS; ZE_RESULT_ERROR_DEVICE_LOST for a handle listed in mock.unreadable,
+ *         or an error for a handle the enumeration mock did not return
  */
 extern "C" ze_result_t __wrap_zesFirmwareGetProperties(zes_firmware_handle_t hFirmware,
 													   zes_firmware_properties_t *pProperties)
@@ -160,6 +163,9 @@ extern "C" ze_result_t __wrap_zesFirmwareGetProperties(zes_firmware_handle_t hFi
 	const auto index = static_cast<size_t>(reinterpret_cast<char *>(hFirmware) - handleStorage.data());
 	if (index >= mock.names.size()) {
 		return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
+	}
+	if (std::ranges::find(mock.unreadable, index) != mock.unreadable.end()) {
+		return ZE_RESULT_ERROR_DEVICE_LOST;
 	}
 	*pProperties = {};
 	mock.names[index].copy(pProperties->name, sizeof(pProperties->name) - 1);
@@ -419,6 +425,171 @@ TEST_CASE("An update of firmware the device exposes still goes on to read the im
 	CHECK(errors == std::string("[Error] Firmware image '") + MISSING_IMAGE + "' is empty or unreadable.\n");
 	CHECK(mock.flashCalls == 0);
 	CHECK(mock.gscQueries == 0);
+}
+
+TEST_CASE("A firmware listed after one with an unknown name is still found")
+{
+	mock = {};
+	mock.names = {"SomeNewFirmware", "GFX"};
+	std::string errors;
+
+	const ze_result_t result = updateType("GFX", errors);
+	CHECK(result == ZE_RESULT_ERROR_INVALID_SIZE);
+	CHECK(errors == std::string("[Error] Firmware image '") + MISSING_IMAGE + "' is empty or unreadable.\n");
+	CHECK(mock.flashCalls == 0);
+}
+
+TEST_CASE("A firmware with an unknown name does not count as a failed enumeration")
+{
+	// Only a successful enumeration gives the igsc hint, so the hint shows that the unknown name was not
+	// taken for a failure.
+	mock = {};
+	mock.names = {"SomeNewFirmware"};
+	std::string errors;
+
+	const ze_result_t result = updateType("GFX", errors);
+	CHECK(result == ZE_RESULT_ERROR_UNKNOWN);
+	CHECK(errors == std::string("[Error] Level Zero Sysman exposes no GFX firmware on device 3.") + IGSC_HINT + "\n");
+	CHECK(mock.gscQueries == 1);
+}
+
+TEST_CASE("A firmware listed after one whose properties cannot be read is still found")
+{
+	mock = {};
+	mock.names = {"GFX_DATA", "GFX"};
+	mock.unreadable = {0};
+	std::string errors;
+
+	const ze_result_t result = updateType("GFX", errors);
+	CHECK(result == ZE_RESULT_ERROR_INVALID_SIZE);
+	CHECK(errors == std::string("[Error] Failed to get firmware properties. 0x70000001 (ZE_RESULT_ERROR_DEVICE_LOST)\n"
+								"[Error] Firmware image '") +
+						MISSING_IMAGE + "' is empty or unreadable.\n");
+	CHECK(mock.flashCalls == 0);
+}
+
+TEST_CASE("A missing firmware on a device in survivability mode names the firmware it exposes")
+{
+	mock = {};
+	mock.names = {"Flash_Override"};
+	const auto deviceHandle = reinterpret_cast<zes_device_handle_t>(&deviceStorage);
+	device dev;
+	REQUIRE(dev.getPCI()->init(deviceHandle) == ZE_RESULT_SUCCESS);
+	dev.setDevState(ZES_DEVICE_STATE_EXT_FLAG_WEDGED | ZES_DEVICE_STATE_EXT_FLAG_SURVIVABILITY);
+	firmware fw;
+	REQUIRE(fw.init(deviceHandle) == ZE_RESULT_SUCCESS);
+
+	auto sink = std::make_shared<CaptureSink>();
+	Logger::instance().setSink(sink);
+	ScopeExit restoreSink{[] { Logger::instance().setSink(nullptr); }};
+
+	firmwareInfo info{};
+	info.firmwareType = "GFX";
+	info.filePath = MISSING_IMAGE;
+	info.deviceIndex = DEVICE_INDEX;
+	info.dev = &dev;
+	CHECK(fw.updateFW(&info) == ZE_RESULT_ERROR_UNKNOWN);
+	CHECK(sink->str() ==
+		  std::string("[Error] Level Zero Sysman exposes no GFX firmware on device 3 in survivability mode (it "
+					  "exposes: Flash_Override).") +
+			  IGSC_HINT + "\n");
+}
+
+TEST_CASE("A device in survivability mode whose firmware cannot be read is not reported as a failed enumeration")
+{
+	// The enumeration lists two firmware, but neither answers its properties query.
+	mock = {};
+	mock.names = {"GFX_DATA", "Flash_Override"};
+	mock.unreadable = {0, 1};
+	const auto deviceHandle = reinterpret_cast<zes_device_handle_t>(&deviceStorage);
+	device dev;
+	REQUIRE(dev.getPCI()->init(deviceHandle) == ZE_RESULT_SUCCESS);
+	dev.setDevState(ZES_DEVICE_STATE_EXT_FLAG_WEDGED | ZES_DEVICE_STATE_EXT_FLAG_SURVIVABILITY);
+	firmware fw;
+	REQUIRE(fw.init(deviceHandle) == ZE_RESULT_SUCCESS);
+
+	auto sink = std::make_shared<CaptureSink>();
+	Logger::instance().setSink(sink);
+	ScopeExit restoreSink{[] { Logger::instance().setSink(nullptr); }};
+
+	firmwareInfo info{};
+	info.firmwareType = "GFX";
+	info.filePath = MISSING_IMAGE;
+	info.deviceIndex = DEVICE_INDEX;
+	info.dev = &dev;
+	CHECK(fw.updateFW(&info) == ZE_RESULT_ERROR_UNKNOWN);
+	CHECK(sink->str() == "[Error] Failed to get firmware properties. 0x70000001 (ZE_RESULT_ERROR_DEVICE_LOST)\n"
+						 "[Error] Failed to get firmware properties. 0x70000001 (ZE_RESULT_ERROR_DEVICE_LOST)\n"
+						 "[Error] Level Zero Sysman exposes no GFX firmware on device 3 in survivability mode (it "
+						 "lists 2 firmware, but none could be read: ZE_RESULT_ERROR_DEVICE_LOST).\n");
+}
+
+TEST_CASE("offersFirmware tells which firmware Sysman offers and what it offers instead")
+{
+	const auto deviceHandle = reinterpret_cast<zes_device_handle_t>(&deviceStorage);
+	// Firmware and AMC lookups log their failures; keep them off the test output.
+	Logger::instance().setSink(std::make_shared<CaptureSink>());
+	ScopeExit restoreSink{[] { Logger::instance().setSink(nullptr); }};
+
+	SUBCASE("a device in flash override mode offers only the FDO image")
+	{
+		mock = {};
+		mock.names = {"Flash_Override"};
+		firmware fw;
+		REQUIRE(fw.init(deviceHandle) == ZE_RESULT_SUCCESS);
+		std::string exposed;
+		CHECK(fw.offersFirmware("FDO", &exposed));
+		CHECK(exposed.empty());
+		CHECK_FALSE(fw.offersFirmware("GFX", &exposed));
+		CHECK(exposed == "it exposes: Flash_Override");
+		CHECK_FALSE(fw.offersFirmware("gfx_data"));
+	}
+	SUBCASE("OP_DATA is offered with the option ROM")
+	{
+		mock = {};
+		mock.names = {"GFX", "OptionROM"};
+		firmware fw;
+		REQUIRE(fw.init(deviceHandle) == ZE_RESULT_SUCCESS);
+		CHECK(fw.offersFirmware("GFX"));
+		CHECK(fw.offersFirmware("OP_CODE"));
+		CHECK(fw.offersFirmware("OP_DATA"));
+	}
+	SUBCASE("a failed enumeration offers nothing and says why")
+	{
+		mock = {};
+		mock.enumResult = ZE_RESULT_ERROR_UNINITIALIZED;
+		firmware fw;
+		REQUIRE(fw.init(deviceHandle) == ZE_RESULT_SUCCESS);
+		std::string exposed;
+		CHECK_FALSE(fw.offersFirmware("GFX", &exposed));
+		CHECK(exposed == "firmware enumeration failed: ZE_RESULT_ERROR_UNINITIALIZED");
+	}
+	SUBCASE("a device that lists no firmware says so")
+	{
+		mock = {};
+		firmware fw;
+		REQUIRE(fw.init(deviceHandle) == ZE_RESULT_SUCCESS);
+		std::string exposed;
+		CHECK_FALSE(fw.offersFirmware("GFX", &exposed));
+		CHECK(exposed == "it exposes no firmware");
+	}
+	SUBCASE("enumerating again after init() keeps no name or handle from before")
+	{
+		mock = {};
+		mock.names = {"GFX", "GFX_DATA"};
+		firmware fw;
+		REQUIRE(fw.init(deviceHandle) == ZE_RESULT_SUCCESS);
+		CHECK(fw.offersFirmware("GFX"));
+
+		// For example after a reset into flash override mode, the device lists other firmware.
+		mock.names = {"Flash_Override"};
+		REQUIRE(fw.init(deviceHandle) == ZE_RESULT_SUCCESS);
+		std::string exposed;
+		CHECK_FALSE(fw.offersFirmware("GFX", &exposed));
+		CHECK(exposed == "it exposes: Flash_Override");
+		CHECK_FALSE(fw.offersFirmware("GFX_DATA"));
+		CHECK(fw.offersFirmware("FDO"));
+	}
 }
 
 TEST_CASE("An FDO update of a device in flash override mode goes on to read the image")

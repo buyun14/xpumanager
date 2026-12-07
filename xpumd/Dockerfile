@@ -72,16 +72,16 @@ RUN dpkg -i ./*.deb  &&  ls -l /usr/lib/x86_64-linux-gnu/libig*.so.*
 FROM builder-base AS builder-deb
 
 # driver stack DEB package versions
-ARG IGC_CORE_VERSION=2.42.6+23070
-ARG COMPUTE_RUNTIME_RELEASE=26.40.40196.8
+ARG IGC_CORE_VERSION=2.43.9+23453
+ARG COMPUTE_RUNTIME_RELEASE=26.44.40734.8
 ARG LIBIGDGMM12_VERSION=22.10.2
 ARG LEVEL_ZERO_VERSION=1.34.0
 
 # Git repo tags & commit hashes to match against them for IGSC source build
-ARG IGSC_VERSION=V1.3.1
-ARG IGSC_COMMIT=483f0b91d4636cbdc8f0503343f858ff2da45432
-ARG METEE_VERSION=6.2.4
-ARG METEE_COMMIT=2e9390294f47c3d88590cb4a6e0293e31fd4a9db
+ARG IGSC_VERSION=V1.3.2
+ARG IGSC_COMMIT=06273c4defa44275c5ab93332499506b5a078760
+ARG METEE_VERSION=6.2.6
+ARG METEE_COMMIT=15e93551dcaffb04b71b659475f72b1664305f87
 
 # SHA256 checksums for packages
 ARG CHECKSUMS_LOADER=checksums-loader.txt
@@ -214,6 +214,7 @@ RUN --mount=type=cache,target=/go/pkg/mod/ \
     install -D dist/xpumd /out/usr/local/bin/xpumd && \
     install -D dist/xpuinfo-cli /out-devel/usr/local/bin/xpuinfo-cli && \
     install -D config-example.yaml /out/etc/xpumd/config-example.yaml && \
+    install -D config-minimal.yaml /out/etc/xpumd/config-minimal.yaml && \
     go -C dist tool -modfile $(pwd)/tools/go.mod \
         go-licenses save . \
                 --ignore github.com/intel/xpumanager/xpumd \
@@ -234,7 +235,7 @@ RUN --mount=type=cache,target=/go/pkg/mod/ \
 
 # Endpoints cannot be limited to localhost in a container,
 # as then accessing them would require using host networking
-RUN sed -i 's/127.0.0.1:/0.0.0.0:/' /out/etc/xpumd/config-example.yaml
+RUN sed -i 's/127.0.0.1:/0.0.0.0:/' /out/etc/xpumd/config-*.yaml
 
 
 # --- Backend from the released DEB package (BACKEND=deb) ---
@@ -267,7 +268,7 @@ ARG LIBIGDGMM12_COMMIT=733c91a19baa65c40f4b1cf95a3991cc8c84d866
 ARG LEVEL_ZERO_VERSION=1.34.0
 
 # The Graphics Compiler is NOT taken from the manifest to avoid compiling it from sources, too.
-ARG IGC_CORE_VERSION=2.40.13+22418
+ARG IGC_CORE_VERSION=2.43.9+23453
 
 # SHA256 checksums for the Graphics Compiler and the Level-Zero loader packages.
 ARG CHECKSUMS_IGC=checksums-igc.txt
@@ -312,10 +313,11 @@ RUN IGC_CORE_RELEASE=${IGC_CORE_VERSION%%+*} && \
     ldconfig
 
 # Install other compute-runtime build dependencies
+# - libnl-genl-3-dev: needed by Sysman for the netlink RAS counters & events, and fabric ports
 # - libtracefs-dev: needed by Sysman for the info log extension functionality
 # - libudev-dev: needed by Sysman for the (udev) events (e.g. device attach/detach)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libtracefs-dev libudev-dev
+    libnl-genl-3-dev libtracefs-dev libudev-dev
 
 # GmmLib provides the graphics memory management library to build against.
 # No devel package is released, so it is built from sources here

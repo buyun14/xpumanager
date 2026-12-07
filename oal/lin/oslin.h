@@ -28,6 +28,7 @@
 #include "kernel_driver.h"
 #include "pch_prod_state.h"
 #include "pci_sysfs.h"
+#include "slot_power.h"
 
 #ifndef MAX_PATH
 #define MAX_PATH 256
@@ -41,7 +42,6 @@
 #define GETOPT_LONG getopt_long
 #define GETGFXFWSTATUS(meiPath) getGfxFwStatus(meiPath)
 #define GETPCHPRODSTATE(meiPath) getPchProdState(meiPath)
-#define PRIVILEGECHECK() privilegeCheck()
 #define ZERO_MEM(mem, size) memset(mem, 0, size)
 #define SETENV(name, value) setenv(name, value, 1)
 #define UNSETENV(name) unsetenv(name)
@@ -87,6 +87,8 @@ typedef wchar_t TCHAR;
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define GETKERNELDRIVERVERSION(bdf) getKernelDriverVersion(bdf)
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#define GETBOUNDPCIDRIVERNAME(bdf) getBoundPciDriverName(bdf)
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define GETPCISLOTLABEL(bdf, permissionDenied) getPciSlotLabel(bdf, permissionDenied)
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define FINDRESOURCEFILE(relativePath) findResourceFile(relativePath)
@@ -118,7 +120,6 @@ public:
 
 thread_id *create_thread(funcptr thread, void *args);
 void wait_for_thread(thread_id *tid);
-bool privilegeCheck();
 char getch();
 void restoreTerminal();
 std::string getLocalCpus(const std::string &bdf);
@@ -142,6 +143,7 @@ bool euMetricsSafeOnThisKernel(std::string *unsafeKernelRelease = nullptr);
 [[nodiscard]] bool sysmanEngineCountersAllowed();
 std::string getPciSlotLabel(const std::string &bdf, bool *permissionDenied = nullptr);
 std::string findResourceFile(const std::string &relativePath);
+[[nodiscard]] SlotPowerInfo getSlotPowerSupport(const std::string &gpuBdf);
 int coldResetViaSysfs(const std::string &gpuBdf);
 std::string getParentOfUpstreamPortBdf(const std::string &gpuBdf);
 int maskSLDInPCIeConfig(const std::string &portBdf, bool *wasAlreadyMasked = nullptr);

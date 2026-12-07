@@ -44,6 +44,9 @@ public:
 	ze_result_t listGpus(devInfo *d);
 	ze_result_t stats(devInfo *d);
 	int run(arg_struct *args);
+
+protected:
+	[[nodiscard]] CommandPlan needs(std::span<char *const> cmdArgs) const override;
 };
 
 using vgpuSubCmdFunc = ze_result_t (cmdVgpu::*)(devInfo *d);
@@ -65,6 +68,8 @@ struct vgpuCmdStruct
 	bool enabled{false};
 	std::string val{}; // NOLINT(readability-redundant-member-init)
 	bool canRunOnIGPU{false};
+	Privilege required{Privilege::NONE}; ///< What the option needs; see planFromOptions()
+	DriverMode driver{DriverMode::None}; ///< Driver mode the option needs beyond the plan's
 };
 
 constexpr std::string_view vgpuCmdName(vgpuCmdType t) noexcept

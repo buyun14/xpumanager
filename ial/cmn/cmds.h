@@ -11,8 +11,10 @@
 #include <device.h>
 #include <driver.h>
 #include <list>
+#include "requirements.h"
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -36,26 +38,12 @@ enum HELP
 
 struct helpCmd
 {
-	char line[MAX_PATH];
-	int char_gap;
+	char line[MAX_PATH]{};
+	int char_gap{};
 
-	// Default constructor
-	helpCmd() { memset(line, 0, sizeof(line)); }
-
-	helpCmd(GAP gap, const char *fmt, ...)
-	{
-		char_gap = (int)gap;
-		va_list args;
-		va_start(args, fmt);
-		vsnprintf(line, sizeof(line), fmt, args);
-		va_end(args);
-	}
-
-	helpCmd(GAP gap)
-	{
-		char_gap = (int)gap;
-		memset(line, 0, MAX_PATH);
-	}
+	helpCmd() = default;
+	helpCmd(GAP gap, const char *fmt, ...);
+	explicit helpCmd(GAP gap);
 };
 
 struct arg_struct
@@ -74,14 +62,6 @@ struct arg_struct
 	return std::span<char *const>{args.argv, static_cast<std::size_t>(args.argc)}.subspan(2);
 }
 
-/// How much of Level Zero must be initialized before a command runs.
-enum class DriverMode
-{
-	None,		// args->sm is never touched
-	SysmanOnly, // zesInit only; the compute runtime (zeInit) is never loaded
-	Full,		// zesInit and zeInit
-};
-
 class cmds
 {
 protected:
@@ -94,13 +74,26 @@ public:
 	void printHelp(std::vector<helpCmd> helpList, HELP helpType = FULL_HELP);
 	virtual void help(HELP helpType = FULL_HELP) = 0;
 	virtual int run(arg_struct *args) = 0;
-	[[nodiscard]] DriverMode requiredDriver(std::span<char *const> cmdArgs) const;
+	/**
+	 * @brief What the dispatcher must check and bring up before run().
+	 *
+	 * Non-virtual so that -h/--help never needs privilege or the driver.
+	 */
+	[[nodiscard]] CommandPlan plan(std::span<char *const> cmdArgs) const;
 	/// Whether run() can still act when the driver fails to initialize. Default: no.
 	[[nodiscard]] virtual bool recoversWithoutDriver(std::span<char *const> cmdArgs) const;
 
 protected:
-	[[nodiscard]] virtual DriverMode driverMode(std::span<char *const> cmdArgs) const;
+	/// Override to declare what this command needs. Default: sysman only, no privilege.
+	[[nodiscard]] virtual CommandPlan needs(std::span<char *const> cmdArgs) const;
 };
+
+namespace CLI {
+class App;
+} // namespace CLI
+
+/// Parses @p cmdArgs with @p app without printing; false on a parse error or help request.
+[[nodiscard]] bool parsesCleanly(CLI::App &app, std::span<char *const> cmdArgs);
 
 typedef void (cmds::*helpFunc)(HELP helpType);
 typedef int (cmds::*runFunc)();
@@ -120,6 +113,16 @@ inline std::string devPciAddr(const devInfo &dev)
 	}
 	return dev.dev->getBDFStr();
 }
+
+/// The GPUs a --device value names: those Level Zero reports, and those listed after them for their state.
+struct SelectedDevices
+{
+	std::vector<devInfo> normal;
+	std::vector<devInfo> survivability; // listed for their state, e.g. survivability mode; see findSurvDevice()
+};
+
+/// Resolves a --device value against both kinds of GPU; see cmds.cpp.
+[[nodiscard]] SelectedDevices selectDevices(driver &sm, std::string_view spec);
 
 /**
  * @brief PCI addresses of a list of devices.

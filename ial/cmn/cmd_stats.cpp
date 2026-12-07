@@ -5,6 +5,7 @@
  */
 
 #include "cmd_stats.h"
+#include "absent.h"
 #include <temperature_ext.h>
 #include "debug.h"
 #include <CLI/CLI.hpp>
@@ -296,7 +297,8 @@ SummaryStats cmdStats::computeSummaryStats(const std::vector<double> &samples)
  *
  * @param [in] device The device to collect RAS counters from
  * @param [out] metrics Output structure to store RAS counter data
- * @return ze_result_t ZE_RESULT_SUCCESS if collection successful
+ * @return ze_result_t ZE_RESULT_SUCCESS if collection successful, or if the device has no RAS
+ *         support, in which case no counters are added
  */
 ze_result_t cmdStats::collectRasCounters(devInfo *device, DeviceMetrics &metrics)
 {
@@ -315,6 +317,12 @@ ze_result_t cmdStats::collectRasCounters(devInfo *device, DeviceMetrics &metrics
 	DBG("Using RAS Experimental extension for error collection.\n");
 	std::map<zes_ras_error_type_t, std::vector<ras_state_exp_t>> rasErrStates;
 	ze_result_t result = rasHandler->getErrorsPerTileRasExp(rasErrStates);
+	if (result == ZE_RESULT_ERROR_UNSUPPORTED_FEATURE) {
+		// The HAL answers this for a device without RAS error sets, or when the experimental RAS API
+		// is unsupported, and has already logged why.
+		DBG("RAS error state not supported for device {}.\n", device->index);
+		return ZE_RESULT_SUCCESS; // Not an error, just not supported
+	}
 	if (result != ZE_RESULT_SUCCESS) {
 		ERR("Failed to collect experimental RAS error state: 0x{:X} ({})\n", result, l0_error_to_string(result));
 		return result;
@@ -932,8 +940,12 @@ ze_result_t cmdStats::collectEuMetricsPerTile(metric *metricHandler, ze_device_h
 											  ze_driver_handle_t driver, EuArrayMetrics &euMetrics)
 {
 	TRACING();
-	if (metricHandler == nullptr || device == nullptr || driver == nullptr) {
-		DBG("Metric handler, device, or driver not available.\n");
+	// The metric streamer belongs to the compute runtime: without a compute handle there is none.
+	if (device == nullptr) {
+		return ZE_RESULT_ERROR_UNINITIALIZED;
+	}
+	if (metricHandler == nullptr || driver == nullptr) {
+		DBG("Metric handler or driver not available.\n");
 		return ZE_RESULT_ERROR_INVALID_ARGUMENT;
 	}
 
@@ -1423,6 +1435,8 @@ ze_result_t cmdStats::collectDeviceStats(devInfo *device, size_t sampleCount, st
 	}
 	const bool singleTile = propsResult == ZE_RESULT_SUCCESS && devProps.numSubdevices <= 1;
 	const bool fdinfoUtil = engineFromFdinfo && singleTile;
+	// Without the compute runtime's own client, an idle GPU would have no fdinfo at all.
+	fdinfo::registerClient(devPciAddr(*device));
 	std::vector<fdinfo::ProcessSnapshot> fdinfoBaseline;
 	if (fdinfoUtil) {
 		fdinfoBaseline = fdinfo::capture(devPciAddr(*device));
@@ -1539,7 +1553,7 @@ ze_result_t cmdStats::collectDeviceStats(devInfo *device, size_t sampleCount, st
 
 		if (euFut.valid()) {
 			// A failed collection is logged inside and leaves the EU rows empty, as before.
-			static_cast<void>(euFut.get());
+			metrics.euResult = euFut.get();
 		}
 	}
 
@@ -1851,6 +1865,16 @@ ze_result_t cmdStats::collectDeviceStats(devInfo *device, size_t sampleCount, st
 		}
 	}
 
+	// A failure with a compute handle is most likely the kernel refusing the OA stream.
+	if (collectEuMetrics && metrics.euResult != ZE_RESULT_SUCCESS &&
+		metrics.euResult != ZE_RESULT_ERROR_UNINITIALIZED) {
+		noteUnavailable(Unavailable::EuMetrics);
+	}
+	if (collectEuMetrics && withheldByZeInit(metrics.euResult)) {
+		for (const char *key : {"eu_active_percent", "eu_stall_percent", "eu_idle_percent"}) {
+			deviceJson["utilization"][key] = absentFor(metrics.euResult);
+		}
+	}
 	if (metrics.euMetrics.valid) {
 		for (const auto &[tileId, samples] : metrics.euMetrics.activePerTile) {
 			SummaryStats stats = computeSummaryStats(samples);
@@ -2154,6 +2178,11 @@ void StatsTextPrinter::addPerTileMetricRows(TableBuilder &table, const nlohmann:
 	}
 
 	const auto &metric = *metricPtr;
+	// An absent value, e.g. absent(NEEDS_ZEINIT).
+	if (metric.is_string()) {
+		table.addRow(label, forText(metric.get_ref<const std::string &>()));
+		return;
+	}
 	if (!metric.is_object() || metric.empty()) {
 		table.addRow(label, "N/A");
 		return;
@@ -2536,7 +2565,7 @@ static std::unordered_map<statsCmdType, statsCmdStruct> statsCmds = {
 	{statsCmdType::STATS_HELP, {}},
 	{statsCmdType::STATS_JSON, {}},
 	{statsCmdType::STATS_DEVICE, {}},
-	{statsCmdType::STATS_EU, {.func = &cmdStats::eu}},
+	{statsCmdType::STATS_EU, {.func = &cmdStats::eu, .driver = DriverMode::NoEngines}},
 	{statsCmdType::STATS_RAS, {.func = &cmdStats::ras}},
 	{statsCmdType::STATS_SAMPLES, {}},
 	{statsCmdType::STATS_INTERVAL, {}},
@@ -2859,6 +2888,55 @@ void OfflinePagesTextPrinter::print(nlohmann::ordered_json *jsonObj)
 	}
 }
 
+namespace {
+
+using StatsCmdMap = std::unordered_map<statsCmdType, statsCmdStruct>;
+
+/// Clears @p cmds and declares stats' options on @p sub, bound into it. run() and needs() share it.
+void declareOptions(CLI::App &sub, StatsCmdMap &cmds)
+{
+	for (auto &[k, v] : cmds) {
+		v.enabled = false;
+		v.val.clear();
+	}
+	sub.set_help_flag("-h,--help", "Print this help message and exit");
+	sub.add_flag("-j,--json", cmds[STATS_JSON].enabled, "Print result in JSON format");
+	sub.add_option("-d,--device,--id", cmds[STATS_DEVICE].val,
+				   "Device index or BDF address, comma-separated for multiple (e.g. 0,1)")
+		->each([&cmds](const std::string &) { cmds[STATS_DEVICE].enabled = true; });
+	sub.add_flag("-e,--eu", cmds[STATS_EU].enabled, "Show EU statistics");
+	sub.add_flag("-r,--ras", cmds[STATS_RAS].enabled, "Show RAS error statistics");
+	sub.add_option("--samples", cmds[STATS_SAMPLES].val, "Number of samples to collect (minimum 1, default: 2)")
+		->each([&cmds](const std::string &) { cmds[STATS_SAMPLES].enabled = true; });
+	sub.add_option("--interval", cmds[STATS_INTERVAL].val, "Sampling interval in milliseconds")
+		->each([&cmds](const std::string &) { cmds[STATS_INTERVAL].enabled = true; });
+	sub.add_flag("--list-offline-pages", cmds[STATS_LIST_OFFLINE_PAGES].enabled,
+				 "List offline memory pages (exclusive; cannot be combined with other stats options)");
+}
+
+} // namespace
+
+/**
+ * @brief stats is sysman-only unless --eu asks for the EU metrics, which need the compute runtime.
+ *
+ * --eu is attempted whatever the privileges look like; a notice follows when it yields nothing.
+ *
+ * @param[in] cmdArgs  argv tokens after the subcommand name.
+ *
+ * @retval {.driver = DriverMode::None}  @p cmdArgs does not parse; run() reports why.
+ * @retval planFromOptions()             Otherwise: --eu needs Full (see statsCmds).
+ */
+CommandPlan cmdStats::needs(std::span<char *const> cmdArgs) const
+{
+	StatsCmdMap parsed = statsCmds;
+	CLI::App sub;
+	declareOptions(sub, parsed);
+	if (!parsesCleanly(sub, cmdArgs)) {
+		return {.driver = DriverMode::None};
+	}
+	return planFromOptions(parsed);
+}
+
 /**
  * @brief Executes the stats run.
  *
@@ -2870,26 +2948,8 @@ int cmdStats::run(arg_struct *args)
 	std::vector<devInfo> deviceList;
 	ze_result_t result;
 
-	// Reset state
-	for (auto &[k, v] : statsCmds) {
-		v.enabled = false;
-		v.val.clear();
-	}
-
 	CLI::App sub{"Show GPU statistics", "stats"};
-	sub.set_help_flag("-h,--help", "Print this help message and exit");
-	sub.add_flag("-j,--json", statsCmds[STATS_JSON].enabled, "Print result in JSON format");
-	sub.add_option("-d,--device,--id", statsCmds[STATS_DEVICE].val,
-				   "Device index or BDF address, comma-separated for multiple (e.g. 0,1)")
-		->each([&](const std::string &) { statsCmds[STATS_DEVICE].enabled = true; });
-	sub.add_flag("-e,--eu", statsCmds[STATS_EU].enabled, "Show EU statistics");
-	sub.add_flag("-r,--ras", statsCmds[STATS_RAS].enabled, "Show RAS error statistics");
-	sub.add_option("--samples", statsCmds[STATS_SAMPLES].val, "Number of samples to collect (minimum 1, default: 2)")
-		->each([&](const std::string &) { statsCmds[STATS_SAMPLES].enabled = true; });
-	sub.add_option("--interval", statsCmds[STATS_INTERVAL].val, "Sampling interval in milliseconds")
-		->each([&](const std::string &) { statsCmds[STATS_INTERVAL].enabled = true; });
-	sub.add_flag("--list-offline-pages", statsCmds[STATS_LIST_OFFLINE_PAGES].enabled,
-				 "List offline memory pages (exclusive; cannot be combined with other stats options)");
+	declareOptions(sub, statsCmds);
 
 	try {
 		sub.parse(args->argc - 1, args->argv + 1);

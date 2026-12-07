@@ -9,9 +9,11 @@
 
 #include "cmds.h"
 #include <os.h>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 enum configCmdType
 {
@@ -108,6 +110,16 @@ constexpr std::string_view configCmdName(configCmdType t) noexcept
 // Prints why setting the health status of a GPU failed; documented at its definition in cmd_config.cpp.
 void reportHealthStatusFailure(uint32_t gpu, ze_result_t result);
 
+/**
+ * @brief Where cmdConfig::checkColdResetPreconditions() reads the state of the system from; tests pass fakes
+ */
+struct ColdResetLookups
+{
+	SlotPowerInfo (*slotPower)(const std::string &gpuBdf);			  ///< Whether the GPU's slot can be power-cycled
+	std::vector<uint32_t> (*gpuProcesses)(const std::string &gpuBdf); ///< IDs of the processes using the GPU
+	std::vector<std::string> (*slotPeers)(const std::string &gpuBdf); ///< Other devices a slot power cycle resets
+};
+
 struct configCmdStruct;
 
 class cmdConfig : public cmds
@@ -118,6 +130,8 @@ public:
 	~cmdConfig() {}
 	void help(HELP helpType = FULL_HELP);
 	void displayDeviceConfig(devInfo *d);
+	static std::string buildDeviceConfigJson(devInfo *d, size_t indent = 0);
+	static void setConfigOption(configCmdType type, std::string val, bool enabled = true);
 	ze_result_t setHealthStatus(devInfo *d);
 	ze_result_t setFrequencyRange(devInfo *d);
 	ze_result_t setFrequencyLock(devInfo *d);
@@ -134,11 +148,12 @@ public:
 	ze_result_t setFanCurveRpm(devInfo *d);
 	ze_result_t getSelectedFanId(int32_t &fanId);
 	ze_result_t coldResetDevice(devInfo *d);
+	[[nodiscard]] static ze_result_t checkColdResetPreconditions(devInfo *d, const ColdResetLookups &lookups);
 	int run(arg_struct *args);
 	[[nodiscard]] bool recoversWithoutDriver(std::span<char *const> cmdArgs) const override;
 
 protected:
-	[[nodiscard]] DriverMode driverMode(std::span<char *const> cmdArgs) const override;
+	[[nodiscard]] CommandPlan needs(std::span<char *const> cmdArgs) const override;
 };
 
 using configSubCmdFunc = ze_result_t (cmdConfig::*)(devInfo *d);
@@ -149,6 +164,8 @@ struct configCmdStruct
 	bool enabled{false};
 	std::string val{};
 	bool canRunOnIGPU{false};
+	Privilege required{Privilege::NONE}; ///< What the option needs; see planFromOptions()
+	DriverMode driver{DriverMode::None}; ///< Driver mode the option needs beyond the plan's
 };
 
 #endif

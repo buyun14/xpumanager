@@ -7,6 +7,7 @@
 #ifndef _DRIVER_H
 #define _DRIVER_H
 
+#include <cstdint>
 #include <optional>
 #include <set>
 #include <span>
@@ -16,6 +17,14 @@
 #include <vector>
 #include "cperlog.h"
 #include "device.h"
+
+/// How much of the Level Zero compute runtime (zeInit) driver::init() brings up. Sysman (zesInit) always comes up.
+enum class ComputeRuntime : std::uint8_t
+{
+	Off,	   ///< No zeInit: devices are enumerated through sysman alone
+	NoEngines, ///< zeInit without engines: core queries and OA metrics; no work submitted, no EU stall stream opened
+	Full,	   ///< zeInit as an application gets it
+};
 
 struct survivabilityDevices
 {
@@ -38,6 +47,17 @@ struct LoaderComponent
 	std::string specVersion; ///< Level Zero API level the component implements, "major.minor".
 };
 
+// What driver::findDevice() matches and how strictly, combined with |.
+enum findDeviceFlags : uint32_t
+{
+	FIND_DEVICE_DEFAULT = 0,
+	// Also match devices in survivability mode. They are numbered after every normal device, the
+	// same way discovery lists them, and only their sysman side (PCI, firmware) is usable.
+	FIND_DEVICE_SURVIVABILITY = 1u << 0,
+	// Fail when any token of a comma-separated list matches no device, instead of skipping it.
+	FIND_DEVICE_ALL_TOKENS = 1u << 1,
+};
+
 struct devGroup
 {
 	uint32_t totalDevicesCount;
@@ -48,10 +68,13 @@ struct devGroup
 class LIBXPUM_API driver
 {
 private:
-	ze_result_t findOneToken(std::string_view token, std::vector<devInfo> *devList);
+	ze_result_t findOneToken(std::string_view token, std::vector<devInfo> *devList, bool includeSurv);
 	// Builds the device list from sysman handles only (no zeInit). Used by the
-	// config --reset path; see init(bool skipZeInit).
+	// config --reset path (ComputeRuntime::Off) and whenever zeInit fails.
 	ze_result_t smOnlyEnumerate();
+	// Reads a Sysman device's ZES_DEVICE_STATE_EXT_FLAG_* values; std::nullopt when the driver cannot tell.
+	[[nodiscard]] static std::optional<zes_device_state_ext_flags_t> readDevState(zes_device_handle_t zesDev,
+																				  const std::string &bdf, bool usable);
 	bool initialized;
 	uint32_t driverCount;
 	uint32_t totalZesDevicesCount;
@@ -84,13 +107,11 @@ public:
 	void setPrintLvl(LogLevel lvl);
 	LogLevel getPrintLvl();
 	void forceDebugSync(LogLevel lvl);
-	// When skipZeInit is true the Level Zero compute runtime (zeInit) is not
-	// initialized; only sysman (zesInit) is brought up and devices are
-	// enumerated via sysman. This is used on the config --reset path so the
-	// compute runtime never opens render fds / GuC exec queues on a device we
-	// are about to reset (which otherwise triggers an xe "Missing outer runtime
-	// PM protection" kernel WARN when the stale queues are torn down at exit).
-	ze_result_t init(bool skipZeInit = false);
+	// ComputeRuntime::Off brings up sysman (zesInit) alone and enumerates devices through it.
+	// config --reset uses it so the compute runtime never opens render fds / GuC exec queues on a
+	// device it is about to reset (which otherwise triggers an xe "Missing outer runtime PM
+	// protection" kernel WARN when the stale queues are torn down at exit).
+	ze_result_t init(ComputeRuntime runtime = ComputeRuntime::Full);
 	bool isDriverLoaded() { return initialized; }
 	ze_result_t zeInitialize();
 	ze_result_t zesInitialize();
@@ -99,7 +120,7 @@ public:
 	ze_result_t getExtensionProperties(ze_driver_handle_t drvr);
 	[[nodiscard]] std::optional<std::string> getLoaderVersion();
 	[[nodiscard]] std::optional<LoaderComponent> getLoaderComponent();
-	ze_result_t findDevice(const char *bdf, std::vector<devInfo> *dev);
+	ze_result_t findDevice(const char *bdf, std::vector<devInfo> *dev, uint32_t flags = FIND_DEVICE_DEFAULT);
 	void findSurvDevice(const char *bdf, std::vector<devInfo> *survDev);
 	ze_result_t findDeviceForRecovery(const char *bdf, std::vector<devInfo> *devList);
 	ze_result_t getLogs(std::string fileName);

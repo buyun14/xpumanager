@@ -13,6 +13,7 @@
 #include "metrics/fan.h"
 #include "metrics/memory.h"
 #include "metrics/power.h"
+#include "metrics/ecc.h"
 #include "metrics/identity.h"
 #include "metrics/clock.h"
 #include "debug.h"
@@ -306,9 +307,15 @@ static std::vector<fdinfo::ProcessSnapshot> fdinfoOf(const devInfo &dev, const f
 	return fdinfoNow != nullptr ? fdinfo::snapshotsFor(*fdinfoNow, pci) : fdinfo::capture(pci);
 }
 
-fdinfo::DeviceSnapshots captureFdinfo(MetricInput inputs)
+fdinfo::DeviceSnapshots captureFdinfo(std::span<const devInfo> devices, MetricInput inputs)
 {
-	return hasInput(inputs, MetricInput::FDINFO) ? fdinfo::captureAll() : fdinfo::DeviceSnapshots{};
+	if (!hasInput(inputs, MetricInput::FDINFO)) {
+		return {};
+	}
+	for (const devInfo &dev : devices) {
+		fdinfo::registerClient(devPciAddr(dev));
+	}
+	return fdinfo::captureAll();
 }
 
 MetricCache populateMetricCacheBegin(devInfo &dev, MetricInput inputs, const fdinfo::DeviceSnapshots *fdinfoNow)
@@ -360,6 +367,7 @@ MetricCache populateMetricCacheBegin(devInfo &dev, MetricInput inputs, const fdi
 		mem->getMemoryRW(&cache.memBefore.read, &cache.memBefore.write, &cache.memMaxBandwidth, &cache.memBefore.ts);
 	}
 	if (hasInput(inputs, MetricInput::FDINFO)) {
+		fdinfo::registerClient(devPciAddr(dev));
 		cache.fdinfoSnap = fdinfoOf(dev, fdinfoNow);
 	}
 	if (hasInput(inputs, MetricInput::EU)) {
@@ -446,6 +454,9 @@ void populateMetricCacheEnd(devInfo &dev, MetricCache &cache, const fdinfo::Devi
 		if (eu) {
 			cache.euSample = *eu;
 			cache.euAvail = true;
+		} else if (dev.deviceHdl != nullptr) {
+			// With a compute handle the likely cause is the kernel refusing the OA stream.
+			noteUnavailable(Unavailable::EuMetrics);
 		}
 	}
 	cache.euPending = {};
@@ -593,9 +604,7 @@ void discardMemBandwidthSpike(std::span<devInfo> devices, std::span<MetricCache>
 //
 //  Registry API implementations
 
-// Each metrics/X.h owns one group and exposes getXMetrics() returning a span. The ECC group
-// (metrics/ecc.h) is left out until its RAS reads are reliable: a RAS call the driver never
-// answers stalls every command that samples it.
+// Each metrics/X.h owns one group and exposes getXMetrics() returning a span.
 
 std::span<const QueryMetric> getQueryMetrics() noexcept
 {
@@ -608,12 +617,13 @@ std::span<const QueryMetric> getQueryMetrics() noexcept
 		const auto fan = fan::getFanMetrics();
 		const auto memory = memory::getMemoryMetrics();
 		const auto power = power::getPowerMetrics();
+		const auto ecc = ecc::getEccMetrics();
 		const auto clock = clock::getClockMetrics();
 		const auto mode = mode::getModeMetrics();
 
 		std::vector<QueryMetric> metricVec;
 		for (const std::span<const QueryMetric> s :
-			 {identity, temperature, utilization, pci, euArray, fan, memory, power, clock, mode}) {
+			 {identity, temperature, utilization, pci, euArray, fan, memory, power, ecc, clock, mode}) {
 			metricVec.insert(metricVec.end(), s.begin(), s.end());
 		}
 		return metricVec;
