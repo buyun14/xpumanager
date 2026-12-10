@@ -39,7 +39,12 @@ Options
 
    The device ID or PCI BDF address to update. Accepts a comma-separated list to
    update several devices at once (e.g., ``-d 0,1,4``). If not specified, the
-   firmware image is applied to all compatible devices.
+   firmware image is applied to all compatible devices. This includes devices
+   in survivability mode that can take the update: Level Zero Sysman offers only
+   part of their firmware, in flash override mode only the FDO image, and
+   ``OP_CODE`` and ``OP_DATA`` are not supported on them. A device in
+   survivability mode that cannot take the update is skipped, with a message
+   that says why.
 
 .. option:: -t <type>, --type <type>
 
@@ -114,6 +119,25 @@ Options
    Only valid with ``-t COMPOSITE``. Flash the ``IFWI`` component of the package
    to the flash override device and nothing else. Without this option ``IFWI``
    is left out, because it is a device recovery image.
+
+AMC Security Revision Number
+----------------------------
+
+The AMC keeps a security revision number (SVN): it refuses firmware whose SVN is
+lower, even with ``--force``, so that older firmware with known security issues
+cannot be installed again. An AMC firmware update asks the AMC to delay its SVN
+update (the Security Revision Number Delayed Update option of DMTF DSP0267), so
+the previous firmware can still be installed if the new one has to be rolled
+back. ``xpu-smi discovery --device`` shows the state under **AMC Firmware SVN
+State**.
+
+The delay is requested only for a component that the AMC reports support for
+(the DSP0267 capability bits) and whose image in the package supports it (bit 3
+of its ComponentOptions). The firmware the AMC runs during the update is the one
+that decides, so an update from AMC firmware without SVN control cannot delay
+the SVN of the new firmware. When the AMC reports SVN control but its firmware
+parameters cannot be read in full, the delay is requested for every component
+whose image supports it.
 
 Examples
 --------
