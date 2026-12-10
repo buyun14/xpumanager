@@ -35,6 +35,7 @@ if is_windows
 elif is_linux
   oal_sources = files(
     'progress.cpp',
+    'lin/arc_b580_temperature.cpp',
     'lin/crashlog_lin.cpp',
     'lin/dynload.cpp',
     'lin/crashlog_lin_exec.cpp',

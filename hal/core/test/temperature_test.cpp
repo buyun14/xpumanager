@@ -17,6 +17,9 @@
 #include <cmath>
 #include <limits>
 #include <vector>
+#ifdef __linux__
+#include "lin.h"
+#endif
 
 namespace {
 
@@ -105,6 +108,25 @@ TEST_CASE("composite temperature sensor uses the Level Zero value")
 {
 	CHECK(static_cast<uint32_t>(ZES_TEMP_SENSORS_COMPOSITE) == 9U);
 }
+
+#ifdef __linux__
+TEST_CASE("Arc B580 register fallback accepts the requested sensor and rejects failed reads")
+{
+	constexpr uint32_t packageAddress = 0x138434;
+	constexpr uint32_t vramAddress = 0x1382c0;
+	const auto package = parseArcB580TemperatureRegister("  (0x00138434): 0x0000012e\n", packageAddress);
+	const auto vram = parseArcB580TemperatureRegister("  (0x001382c0): 0x00000030\n", vramAddress);
+	REQUIRE(package);
+	REQUIRE(vram);
+	CHECK(*package == doctest::Approx(46.0));
+	CHECK(*vram == doctest::Approx(48.0));
+	CHECK_FALSE(parseArcB580TemperatureRegister("(0x001382c0): 0x00000030", packageAddress));
+	CHECK_FALSE(parseArcB580TemperatureRegister("(0x00138434): 0xffffffff", packageAddress));
+	CHECK_FALSE(parseArcB580TemperatureRegister("(0x00138434): 0x00000000", packageAddress));
+	CHECK_FALSE(parseArcB580TemperatureRegister("(0x00138434): 0x0000002e?", packageAddress));
+	CHECK_FALSE(parseArcB580TemperatureRegister("intel_reg: Permission denied", packageAddress));
+}
+#endif
 
 // Tests for temperature::mr4CodeToCelsius(), which converts a JEDEC LPDDR5
 // MR4 thermal refresh code (0..7) to the max-of-range Celsius value. Values

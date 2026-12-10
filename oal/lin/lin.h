@@ -11,8 +11,10 @@
 #include <cstdint>
 #include <cstring>
 #include <getopt.h>
+#include <optional>
 #include <pthread.h>
 #include <string>
+#include <string_view>
 #include <unistd.h>
 #include <sys/time.h>
 #include <vector>
@@ -48,6 +50,10 @@ public:
 };
 
 SystemCommandResult execCommand(const std::string &command);
+
+// Arc B580 temperature in Celsius, from xe hwmon or a read-only register query.
+[[nodiscard]] std::optional<double> readArcB580Temperature(const std::string &bdf, bool memory);
+[[nodiscard]] std::optional<double> parseArcB580TemperatureRegister(std::string_view output, uint32_t address);
 
 /**
  * @brief Report whether an executable named @p name is reachable via $PATH.

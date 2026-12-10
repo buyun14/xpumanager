@@ -39,8 +39,8 @@ ze_result_t tempGetter(devInfo &d, MetricValue &out, const MetricCache &)
 constexpr auto gpu = // NOLINT(readability-identifier-naming)
 	QueryMetric{.name = "temperature.gpu",
 				.unit = "C",
-				.description =
-					"GPU core temperature per tile or device; device-level is the tile average for multi-tile GPUs",
+				.description = "GPU core temperature per tile or device; device-level is the tile average for multi-tile "
+							   "GPUs. Arc B580 falls back to GPU package temperature when Sysman cannot read the core sensor",
 				.source = MetricSource::Live,
 				.groups = MetricGroup::TEMPERATURE,
 				.getter = tempGetter<&::temperature::getCoreTemp>};

@@ -68,15 +68,19 @@ private:
 	// (0-7) instead of a value in Celsius. Detected at init and used by the
 	// memory-temperature getters to convert MR4 -> max-of-range Celsius.
 	bool hasLpddr5Memory;
+	std::string pciAddress;
+	bool pciTemperatureFallbackAllowed = false;
 
 	void loadTemperatureThresholds();
 	void loadThresholdSection(const nlohmann::json &thresholdsJson, const std::string &key,
 							  std::function<void(uint32_t, uint64_t)> setter);
 	ze_result_t detectLpddr5Memory(zes_device_handle_t device);
+	[[nodiscard]] bool readPciTemperature(zes_temp_sensors_t type, double &temp) const;
 
 public:
 	temperature();
 	~temperature();
+	void setPciAddress(const std::string &bdf) { pciAddress = bdf; }
 	ze_result_t enumTemperatureDomains(zes_device_handle_t device);
 	ze_result_t getProperties(zes_temp_handle_t temperatureHandle, zes_temp_properties_t *properties);
 	ze_result_t getState(zes_temp_handle_t temperatureHandle, double *temp);

@@ -1108,6 +1108,7 @@ ze_result_t device::smDevInit(zes_driver_handle_t zesDri, zes_device_handle_t ze
 		// of the classes
 		func->init(zesDevice);
 	}
+	temperatureInstance.setPciAddress(pciInstance.getBDFStr());
 
 	// Initialize power module with parent device context for tile support
 	ze_result_t result = powerInstance.init(zesDevice, this);

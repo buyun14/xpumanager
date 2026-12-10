@@ -12,6 +12,32 @@
 #include <map>
 #include <memory>
 #include <vector>
+#ifdef __linux__
+#include "lin.h"
+#endif
+
+namespace {
+
+bool canUseTemperatureFallback(ze_result_t result)
+{
+	return result == ZE_RESULT_ERROR_UNSUPPORTED_FEATURE || result == ZE_RESULT_ERROR_NOT_AVAILABLE ||
+		   result == ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS;
+}
+
+} // namespace
+
+bool temperature::readPciTemperature(UNUSED zes_temp_sensors_t type, UNUSED double &temp) const
+{
+#ifdef __linux__
+	if (type == ZES_TEMP_SENSORS_GPU || type == ZES_TEMP_SENSORS_MEMORY) {
+		if (const auto reading = readArcB580Temperature(pciAddress, type == ZES_TEMP_SENSORS_MEMORY)) {
+			temp = *reading;
+			return true;
+		}
+	}
+#endif
+	return false;
+}
 
 /**
  * @brief Helper function to parse device ID from hexadecimal string
@@ -366,8 +392,8 @@ ze_result_t temperature::getState(zes_temp_handle_t temperatureHandle, double *t
 /**
  * @brief Gets temperature for a specific sensor type
  *
- * This function searches for temperature sensors matching the specified type
- * and returns the reading of the first one that can be read.
+ * This function returns the first readable Sysman sensor matching the specified type.
+ * On Linux, an Arc B580 can also supply package and VRAM readings through its PCI device.
  *
  * @param [in]  type The specific temperature sensor type to query
  * @param [out] temp Receives the sensor's reading, in Celsius except for an LPDDR5 memory sensor's raw
@@ -392,10 +418,12 @@ ze_result_t temperature::getTemp(zes_temp_sensors_t type, double *temp)
 	*temp = 0.0; // Default value if no temperature found
 	// Stays UNSUPPORTED_FEATURE until a sensor of the type is found.
 	ze_result_t readResult = ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+	bool canFallback = pciTemperatureFallbackAllowed;
 
 	for (uint32_t i = 0; i < temperatureCount; ++i) {
 		result = getProperties(temperatureHandles[i], &properties);
 		if (result != ZE_RESULT_SUCCESS) {
+			canFallback = canFallback && canUseTemperatureFallback(result);
 			DBG("Failed to get properties for temperature sensor {}: 0x{:X} ({})\n", i, result,
 				l0_error_to_string(result));
 			continue;
@@ -406,6 +434,7 @@ ze_result_t temperature::getTemp(zes_temp_sensors_t type, double *temp)
 			if (result == ZE_RESULT_SUCCESS) {
 				return result;
 			} else {
+				canFallback = canFallback && canUseTemperatureFallback(result);
 				DBG("Failed to get state for temperature sensor {} (type {}): 0x{:X} ({})\n", i, type, result,
 					l0_error_to_string(result));
 				// UNSUPPORTED_FEATURE is kept for a device without a sensor of the type; this one exists.
@@ -415,6 +444,9 @@ ze_result_t temperature::getTemp(zes_temp_sensors_t type, double *temp)
 		}
 	}
 
+	if (canFallback && readPciTemperature(type, *temp)) {
+		return ZE_RESULT_SUCCESS;
+	}
 	return readResult;
 }
 
@@ -467,11 +499,13 @@ ze_result_t temperature::getTempPerTile(zes_temp_sensors_t type, std::map<uint32
 {
 	TRACING();
 	tileTemperatures.clear();
+	bool canFallback = pciTemperatureFallbackAllowed;
 
 	for (uint32_t i = 0; i < temperatureCount; ++i) {
 		zes_temp_properties_t properties = {};
 		ze_result_t result = getProperties(temperatureHandles[i], &properties);
 		if (result != ZE_RESULT_SUCCESS) {
+			canFallback = canFallback && canUseTemperatureFallback(result);
 			DBG("Failed to get properties for temperature sensor {}\n", i);
 			continue;
 		}
@@ -488,6 +522,7 @@ ze_result_t temperature::getTempPerTile(zes_temp_sensors_t type, std::map<uint32
 		double temp = 0.0;
 		result = getState(temperatureHandles[i], &temp);
 		if (result != ZE_RESULT_SUCCESS) {
+			canFallback = canFallback && canUseTemperatureFallback(result);
 			DBG("Failed to get state for temperature sensor {}: 0x{:X} ({})\n", i, result, l0_error_to_string(result));
 			continue;
 		}
@@ -506,6 +541,11 @@ ze_result_t temperature::getTempPerTile(zes_temp_sensors_t type, std::map<uint32
 		}
 	}
 
+	// Arc B580 has one tile and its fallback sensors are device-level.
+	double temp = 0.0;
+	if (tileTemperatures.empty() && canFallback && readPciTemperature(type, temp)) {
+		tileTemperatures.emplace(0, temp);
+	}
 	return ZE_RESULT_SUCCESS;
 }
 
@@ -639,6 +679,7 @@ ze_result_t temperature::init(zes_device_handle_t device)
 {
 	TRACING();
 	ze_result_t result = enumTemperatureDomains(device);
+	pciTemperatureFallbackAllowed = result == ZE_RESULT_SUCCESS || canUseTemperatureFallback(result);
 	// Detect LPDDR5 memory so memory-temp getters can convert the MR4 thermal
 	// code reported by the device into a Celsius value. Best-effort: the result
 	// is intentionally ignored so a detection failure does not mask the
