@@ -4,6 +4,7 @@
  */
 
 #include "cmd_query.h"
+#include "absent.h"
 #include "printer.h"
 #include "bounded_call.h"
 #include "cmd_discovery.h"
@@ -48,7 +49,7 @@ using ComputedStatic = std::optional<std::string> (*)(devInfo &dev);
 
 [[nodiscard]] std::optional<std::string> deviceStateOf(devInfo &dev)
 {
-	return std::string{dev.dev->isInSurvMode() ? DEVICE_STATE_SURV_MODE : DEVICE_STATE_NORMAL};
+	return std::string{xpum::detail::deviceConditionOf(dev.dev->getDevState()).state};
 }
 
 /// The number of the device's DRM card node, e.g. 1 for /dev/dri/card1.
@@ -77,6 +78,10 @@ using ComputedStatic = std::optional<std::string> (*)(devInfo &dev);
 	return std::string{p->getFuncType() == DEVICE_FUNCTION_TYPE_VIRTUAL ? "virtual" : "physical"};
 }
 
+/// Peer Type names what a GPU's fabric links end at, a fabric switch or the peer GPU. GPUs this
+/// tool supports have no fabric interconnect, so none has a switch in that path.
+[[nodiscard]] std::optional<std::string> peerTypeOf(devInfo &) { return std::string{"Direct Connected"}; }
+
 /** One static property: where its text comes from and which section shows it. */
 struct StaticSpec
 {
@@ -95,6 +100,7 @@ constexpr auto STATIC_TABLE = std::to_array<StaticSpec>({
 	{"part_number",          MetricGroup::IDENTITY, &cmdDiscovery::partNumber,                nullptr,               true},
 	{"virtualization_mode",  MetricGroup::IDENTITY, nullptr,                                  &virtualizationModeOf, false},
 	{"pci_slot",             MetricGroup::PCI,      &cmdDiscovery::pciSlot,                   nullptr,               false},
+	{"peer_type",            MetricGroup::PCI,      nullptr,                                  &peerTypeOf,           false},
 	{"stepping",             MetricGroup::IDENTITY, &cmdDiscovery::stepping,                  nullptr,               false},
 	{"number_of_tiles",      MetricGroup::COMPUTE,  &cmdDiscovery::numberOfTiles,             nullptr,               false},
 	{"number_of_slices",     MetricGroup::COMPUTE,  &cmdDiscovery::numberOfSlices,            nullptr,               false},
@@ -136,37 +142,6 @@ constexpr auto STATIC_TABLE = std::to_array<StaticSpec>({
 		return std::nullopt;
 	}
 	return value;
-}
-
-/**
- * @brief Says what the caller lacks to read a value with @p requirement.
- *
- * @param[in] requirement What the value needs.
- * @param[in] meiPath     The device's MEI node, for Requirement::MeiDevice; empty when it has none.
- *
- * @retval reason  "requires ..." naming what is missing.
- * @retval nullopt The requirement is met, or there is none.
- */
-[[nodiscard]] std::optional<std::string> missingAccess(Requirement requirement, const std::string &meiPath)
-{
-	switch (requirement) {
-	case Requirement::SysAdmin:
-	case Requirement::Perfmon: {
-		const auto cap = requirement == Requirement::SysAdmin ? Capability::SysAdmin : Capability::Perfmon;
-		if (hasCapability(cap)) {
-			return std::nullopt;
-		}
-		return "requires " + std::string{capabilityName(cap)};
-	}
-	case Requirement::MeiDevice:
-		if (meiPath.empty() || canReadWrite(meiPath)) {
-			return std::nullopt;
-		}
-		return "requires read-write access to " + meiPath;
-	case Requirement::None:
-		break;
-	}
-	return std::nullopt;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -257,8 +232,7 @@ constexpr std::string_view BUS_ID_FIELD = "pci.bus_id";
 
 // Identity first, then one section per subsystem. Values that need extra GSC or AMC round trips
 // per device are left out, as are rows that no current device, driver and kernel gives useful
-// values for (PCIe replays, power limit range, fan speed). ECC is left out until its RAS reads
-// are reliable: a RAS call the driver never answers would stall the whole report.
+// values for (PCIe replays, power limit range, pending ECC state, offline pages, fan speed).
 // clang-format off
 constexpr auto LAYOUT_HEAD = std::to_array<Spec>({
 	fieldOf(0, "Product Name", "product_name", "name"),
@@ -273,7 +247,9 @@ constexpr auto LAYOUT_HEAD = std::to_array<Spec>({
 	staticOf(0, "Board Part Number", "board_part_number", "part_number"),
 	sectionOf(0, "Platform Info", "platform_info"),
 		staticOf(1, "Slot Number", "slot_number", "pci_slot"),
+		staticOf(1, "Peer Type", "peer_type", "peer_type"),
 	staticOf(0, "Device State", "device_state", "device_state"),
+	fieldOf(0, "Persistence Mode", "persistence_mode", "persistence.mode"),
 	sectionOf(0, "GPU Virtualization Mode", "gpu_virtualization_mode"),
 		staticOf(1, "Virtualization Mode", "virtualization_mode", "virtualization_mode"),
 		optionalFieldOf(1, "Enabled VFs", "enabled_vfs", "vf.enabled"),
@@ -296,12 +272,6 @@ constexpr auto LAYOUT_HEAD = std::to_array<Spec>({
 				linkFieldOf(3, "Max", "max", "pcie.link.width.max").needing(Requirement::SysAdmin),
 				linkFieldOf(3, "Current", "current", "pcie.link.width.current").needing(Requirement::SysAdmin),
 				optionalFieldOf(3, "Host Max", "host_max", "pcie.link.width.host_max"),
-		sectionOf(1, "PCIe Errors", "pcie_errors"),
-			optionalFieldOf(2, "Correctable", "correctable", "pcie.errors.correctable"),
-			optionalFieldOf(2, "Non-Fatal", "non_fatal", "pcie.errors.non_fatal"),
-			optionalFieldOf(2, "Fatal", "fatal", "pcie.errors.fatal"),
-			optionalFieldOf(2, "Replay Number Rollovers", "replay_number_rollovers", "pcie.errors.replay_rollovers"),
-			optionalFieldOf(2, "Replay Timer Timeouts", "replay_timer_timeouts", "pcie.errors.replay_timeouts"),
 		fieldOf(1, "Tx Throughput", "tx_throughput", "pcie.tx.throughput.kbs"),
 		fieldOf(1, "Rx Throughput", "rx_throughput", "pcie.rx.throughput.kbs"),
 		optionalFieldOf(1, "Atomic Caps Inbound", "atomic_caps_inbound", "pcie.atomic.completer").needing(Requirement::SysAdmin),
@@ -326,6 +296,9 @@ constexpr auto LAYOUT_TAIL = std::to_array<Spec>({
 		fieldOf(1, "Free", "free", "memory.free"),
 	sectionOf(0, "BAR Memory", "bar_memory"),
 		fieldOf(1, "Total", "total", "pci.bar.memory.size"),
+		optionalFieldOf(1, "CPU Visible", "cpu_visible", "pci.bar.memory.cpu_visible"),
+		optionalFieldOf(1, "Used", "used", "pci.bar.memory.used"),
+		optionalFieldOf(1, "Free", "free", "pci.bar.memory.free"),
 		optionalFieldOf(1, "Resizable BAR", "resizable_bar", "pci.bar.resizable").needing(Requirement::SysAdmin),
 	sectionOf(0, "Memory Info", "memory_info"),
 		staticOf(1, "Memory Type", "memory_type", "memory_type"),
@@ -346,13 +319,43 @@ constexpr auto LAYOUT_TAIL = std::to_array<Spec>({
 		optionalFieldOf(1, "Video", "video", "utilization.video").needing(Requirement::Perfmon),
 		optionalFieldOf(1, "Video Enhancement", "video_enhancement", "utilization.video_enhancement").needing(Requirement::Perfmon),
 		fieldOf(1, "Copy", "copy", "utilization.copy").needing(Requirement::Perfmon),
+	sectionOf(0, "ECC Mode", "ecc_mode"),
+		fieldOf(1, "Current", "current", "ecc.mode.current"),
+		optionalFieldOf(1, "Pending", "pending", "ecc.mode.pending"),
+	sectionOf(0, "ECC Errors", "ecc_errors"),
+		sectionOf(1, "Aggregate", "aggregate"),
+			fieldOf(2, "Correctable", "correctable", "ecc.errors.corrected.aggregate.total"),
+			fieldOf(2, "Uncorrectable", "uncorrectable", "ecc.errors.uncorrected.aggregate.total"),
+			// Each driver reports its own set of categories (the netlink ones on xe, the others on
+			// i915), so only those the device reports are printed.
+			optionalFieldOf(2, "Memory Correctable", "memory_correctable", "ras.memory.errors.correctable"),
+			optionalFieldOf(2, "Memory Uncorrectable", "memory_uncorrectable", "ras.memory.errors.uncorrectable"),
+			optionalFieldOf(2, "PCIe Correctable", "pcie_correctable", "ras.pcie.errors.correctable"),
+			optionalFieldOf(2, "PCIe Uncorrectable", "pcie_uncorrectable", "ras.pcie.errors.uncorrectable"),
+			optionalFieldOf(2, "SoC Internal Correctable", "soc_internal_correctable", "ras.soc_internal.errors.correctable"),
+			optionalFieldOf(2, "SoC Internal Uncorrectable", "soc_internal_uncorrectable", "ras.soc_internal.errors.uncorrectable"),
+			optionalFieldOf(2, "Compute Correctable", "compute_correctable", "ras.compute.errors.correctable"),
+			optionalFieldOf(2, "Compute Uncorrectable", "compute_uncorrectable", "ras.compute.errors.uncorrectable"),
+			optionalFieldOf(2, "Fabric Correctable", "fabric_correctable", "ras.fabric.errors.correctable"),
+			optionalFieldOf(2, "Fabric Uncorrectable", "fabric_uncorrectable", "ras.fabric.errors.uncorrectable"),
+			optionalFieldOf(2, "Scale Correctable", "scale_correctable", "ras.scale.errors.correctable"),
+			optionalFieldOf(2, "Scale Uncorrectable", "scale_uncorrectable", "ras.scale.errors.uncorrectable"),
+			optionalFieldOf(2, "Cache Correctable", "cache_correctable", "ras.cache.errors.correctable"),
+			optionalFieldOf(2, "Cache Uncorrectable", "cache_uncorrectable", "ras.cache.errors.uncorrectable"),
+			optionalFieldOf(2, "Non-Compute Correctable", "non_compute_correctable", "ras.non_compute.errors.correctable"),
+			optionalFieldOf(2, "Non-Compute Uncorrectable", "non_compute_uncorrectable", "ras.non_compute.errors.uncorrectable"),
+			optionalFieldOf(2, "Resets", "resets", "ras.reset"),
+			optionalFieldOf(2, "Programming Errors", "programming_errors", "ras.programming.errors"),
+			optionalFieldOf(2, "Driver Errors", "driver_errors", "ras.driver.errors"),
+		optionalFieldOf(1, "Offline Pages", "offline_pages", "memory.offline_pages"),
+		optionalFieldOf(1, "Memory Repair", "memory_repair", "memory.repair_status"),
 	sectionOf(0, "Temperature", "temperature"),
 		fieldOf(1, "GPU Current Temp", "gpu_current_temp", "temperature.gpu"),
 		fieldOf(1, "GPU Shutdown Temp", "gpu_shutdown_temp", "temperature.gpu.threshold.shutdown"),
 		fieldOf(1, "GPU Slowdown Temp", "gpu_slowdown_temp", "temperature.gpu.threshold.throttle"),
 		optionalFieldOf(1, "GPU Max Operating Temp", "gpu_max_operating_temp", "temperature.gpu.max"),
+		fieldOf(1, "GPU T.Limit Temp", "gpu_t_limit_temp", "temperature.gpu.tlimit"),
 		fieldOf(1, "Memory Current Temp", "memory_current_temp", "temperature.memory"),
-		fieldOf(1, "Memory Shutdown Temp", "memory_shutdown_temp", "temperature.memory.threshold.shutdown"),
 		fieldOf(1, "Memory Slowdown Temp", "memory_slowdown_temp", "temperature.memory.threshold.throttle"),
 		optionalFieldOf(1, "Memory Max Operating Temp", "memory_max_operating_temp", "temperature.memory.max"),
 	sectionOf(0, "GPU Power Readings", "gpu_power_readings"),
@@ -460,11 +463,15 @@ struct BuildContext
  * @param[in] result The getter's result.
  *
  * @retval "driver did not respond" CALL_ABANDONED: the call did not return in time.
+ * @retval NEEDS_ZEINIT             withheldByZeInit(): only the compute runtime reports the value.
  * @retval empty                    Anything else.
  */
-[[nodiscard]] constexpr std::string_view absentReasonOf(ze_result_t result) noexcept
+[[nodiscard]] std::string_view absentReasonOf(ze_result_t result) noexcept
 {
-	return result == CALL_ABANDONED ? "driver did not respond" : std::string_view{};
+	if (result == CALL_ABANDONED) {
+		return "driver did not respond";
+	}
+	return withheldByZeInit(result) ? NEEDS_ZEINIT : std::string_view{};
 }
 
 [[nodiscard]] QueryNode leafOf(std::string_view label, std::string_view key, std::optional<std::string> value,
@@ -567,7 +574,14 @@ void buildRows(std::span<const Spec> rows, const BuildContext &ctx, std::vector<
 		if (known == nullptr || !shown(known->group, ctx.selection) || !ctx.staticProps.has(spec.source)) {
 			return std::nullopt;
 		}
-		return leafOf(spec.label, spec.key, ctx.staticProps.get(spec.source));
+		auto value = ctx.staticProps.get(spec.source);
+		// A property getter writes an absent value with its reason; the report shows the reason in text only.
+		const auto reason = value ? absentReason(*value) : std::nullopt;
+		auto node = leafOf(spec.label, spec.key, reason ? std::nullopt : std::move(value));
+		if (reason) {
+			node.absentReason = std::string{*reason};
+		}
+		return node;
 	}
 	default: {
 		const auto *busId = registered(BUS_ID_FIELD);
@@ -933,14 +947,14 @@ QueryNode buildDeviceNode(std::string_view bdf, const QuerySelection &selection,
 	return device;
 }
 
-QueryNode survivabilityNode(std::string_view bdf)
+QueryNode deviceStateNode(std::string_view bdf, std::string_view state, std::string_view recoveryAction)
 {
 	QueryNode device;
 	device.label = "GPU " + std::string{bdf};
 	device.key = "pci_bus_id";
 	device.value = std::string{bdf};
-	device.children.push_back(leafOf("Device State", "device_state", std::string{DEVICE_STATE_SURV_MODE}));
-	device.children.push_back(leafOf("GPU Recovery Action", "gpu_recovery_action", "Firmware update and GPU reset"));
+	device.children.push_back(leafOf("Device State", "device_state", std::string{state}));
+	device.children.push_back(leafOf("GPU Recovery Action", "gpu_recovery_action", std::string{recoveryAction}));
 	return device;
 }
 
@@ -978,7 +992,7 @@ namespace {
 			continue;
 		}
 		std::string line;
-		const ze_result_t result = (discovery.*spec.getter)(&dev, &line);
+		const ze_result_t result = discovery.readProperty(spec.getter, &dev, &line);
 		staticProps.values.push_back({spec.key, result == ZE_RESULT_SUCCESS ? std::optional{line} : std::nullopt});
 	}
 	return staticProps;
@@ -1200,12 +1214,14 @@ RenderedFrame QuerySession::renderFrame()
 
 	FrameFdinfo frameFdinfo{.start = {}, .windowEnd = {}};
 	if (inputs != metrics::MetricInput::NONE) {
-		frameFdinfo.start = metrics::captureFdinfo(inputs);
+		frameFdinfo.start = metrics::captureFdinfo(devices, inputs);
 		if (firstFrame) {
 			const auto windowEnd = std::chrono::steady_clock::now() + metrics::detail::SAMPLE_WINDOW;
-			const auto captureAtWindowEnd = [this, windowEnd] {
+			// The capture above registered every device's client, so this thread needs no device:
+			// the sampling threads use the same devInfo objects meanwhile.
+			const auto captureAtWindowEnd = [frameInputs = inputs, windowEnd] {
 				xpum::watchdog::sleepUntil(windowEnd);
-				return metrics::captureFdinfo(inputs);
+				return metrics::captureFdinfo({}, frameInputs);
 			};
 			frameFdinfo.windowEnd = std::async(std::launch::async, captureAtWindowEnd).share();
 		}
@@ -1221,7 +1237,9 @@ RenderedFrame QuerySession::renderFrame()
 		report.gpus.push_back(task.get());
 	}
 	for (auto &dev : survivability) {
-		report.gpus.push_back(survivabilityNode(devPciAddr(dev)));
+		const auto condition = xpum::detail::deviceConditionOf(dev.dev->getDevState());
+		const auto action = xpum::detail::deviceRecoveryActionOf(*dev.dev).value_or(condition.recoveryAction);
+		report.gpus.push_back(deviceStateNode(devPciAddr(dev), condition.state, action));
 	}
 	firstFrame = false;
 
@@ -1246,50 +1264,6 @@ constexpr auto SINGLE_SHOT_INTERVAL = std::chrono::milliseconds{0};
 constexpr auto DEFAULT_LOOP_INTERVAL = std::chrono::seconds{1};
 constexpr int OPTION_TEXT_WIDTH = 72;
 constexpr std::size_t ERROR_LIST_WIDTH = 68;
-
-/// The normal and the survivability GPUs a --device value names.
-struct SelectedDevices
-{
-	std::vector<devInfo> normal;
-	std::vector<devInfo> survivability;
-};
-
-/**
- * @brief Resolves a --device value against both the normal and the survivability GPUs.
- *
- * Each comma-separated selector is looked up among the survivability GPUs first, so one that
- * names such a GPU is not also reported as an unknown normal device. A selector that names
- * no GPU is reported and skipped.
- *
- * @param[in] sm   The driver that enumerated the GPUs.
- * @param[in] spec Device indices or PCI addresses, comma-separated; empty selects every GPU.
- *
- * @return The selected GPUs of each kind, without duplicates, in the order they were named.
- */
-[[nodiscard]] SelectedDevices selectDevices(driver &sm, std::string_view spec)
-{
-	SelectedDevices selected;
-	if (spec.empty()) {
-		std::ignore = sm.findDevice("", &selected.normal);
-		sm.findSurvDevice("", &selected.survivability);
-		return selected;
-	}
-	for (const auto part : spec | std::views::split(',')) {
-		const std::string token{part.begin(), part.end()};
-		if (token.empty()) {
-			continue;
-		}
-		const std::size_t before = selected.survivability.size();
-		sm.findSurvDevice(token.c_str(), &selected.survivability);
-		if (selected.survivability.size() == before) {
-			// A selector that matches nothing is logged by findDevice.
-			std::ignore = sm.findDevice(token.c_str(), &selected.normal);
-		}
-	}
-	xpum::detail::deduplicateByIndex(selected.normal);
-	xpum::detail::deduplicateByIndex(selected.survivability);
-	return selected;
-}
 
 /// `query` with no arguments prints the report; only `query help` is a help request.
 [[nodiscard]] bool printsHelpOnly(std::span<char *const> cmdArgs)
@@ -1387,7 +1361,7 @@ void cmdQuery::help(HELP helpType)
 	helpList.emplace_back(TITLE, "Print a report of the main attributes of each GPU");
 	helpList.emplace_back(BLANK);
 	helpList.emplace_back(TITLE, "Usage: %s query [Options]", progName.c_str());
-	helpList.emplace_back(HEADING, "%s query --display MEMORY,POWER --id 0", progName.c_str());
+	helpList.emplace_back(HEADING, "%s query --display MEMORY,ECC --id 0", progName.c_str());
 	helpList.emplace_back(HEADING, "%s query --json", progName.c_str());
 	helpList.emplace_back(HEADING, "%s query --loop 5 --count 3 --file report.txt", progName.c_str());
 	helpList.emplace_back(BLANK);
@@ -1404,16 +1378,18 @@ void cmdQuery::help(HELP helpType)
 }
 
 /**
- * @brief `query help` only prints help; any other form reads devices.
+ * @brief `query help` only prints help; any other form reads devices, including core properties
+ *        (IP version, EU count) that need no engine.
  *
  * @param[in] cmdArgs argv tokens after the subcommand name.
  *
- * @retval DriverMode::None `query help`.
- * @retval DriverMode::Full Otherwise.
+ * @retval {.driver = DriverMode::None}    `query help`.
+ * @retval {.driver = DriverMode::NoEngines}  Otherwise.
  */
-DriverMode cmdQuery::driverMode(std::span<char *const> cmdArgs) const
+CommandPlan cmdQuery::needs(std::span<char *const> cmdArgs) const
 {
-	return printsHelpOnly(cmdArgs) ? DriverMode::None : DriverMode::Full;
+	return printsHelpOnly(cmdArgs) ? CommandPlan{.driver = DriverMode::None}
+								   : CommandPlan{.driver = DriverMode::NoEngines};
 }
 
 std::variant<QueryOptions, int> cmdQuery::parseOptions(arg_struct *args)

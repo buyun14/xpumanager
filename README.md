@@ -108,7 +108,6 @@ $ xpu-smi discovery -d 0
 |           | PCIe Max Bandwidth: 15.75 GB/s                                                       |
 |           |                                                                                      |
 |           | Memory Physical Size: 12216.00 MiB                                                   |
-|           | Max Mem Alloc Size: 11605.20 MiB                                                     |
 |           | ECC State: disabled                                                                  |
 |           | Number of Memory Channels: 12                                                        |
 |           | Memory Bus Width: 384                                                                |
@@ -166,6 +165,11 @@ dependencies automatically. If needed, they can also be installed explicitly:
 ```
 sudo apt install libhwloc15 libpciaccess0 libigsc1 libze1 libze-intel-gpu1
 ```
+
+Use `libigsc1` 1.1.0 or newer. Level Zero reads the GPU firmware versions through
+it, and older releases cannot find the firmware interface of some GPUs, so
+`xpu-smi discovery` shows their GFX firmware versions empty and, when run as root,
+prints an error that names the device and its MEI node.
 
 **Troubleshooting**
 

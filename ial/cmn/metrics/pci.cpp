@@ -272,26 +272,6 @@ ze_result_t hostMaxGetter(devInfo &d, MetricValue &out, const MetricCache &)
 	return ZE_RESULT_SUCCESS;
 }
 
-/**
- * @brief Reads one AER error counter of the device.
- *
- * @tparam COUNT The counter, e.g. PcieAerCounts::correctable.
- *
- * @retval ZE_RESULT_SUCCESS                   @p out holds the count.
- * @retval ZE_RESULT_ERROR_UNSUPPORTED_FEATURE No PCI HAL, the device has no AER counters, or the
- *                                             OS does not report them (Windows).
- */
-template <uint64_t PcieAerCounts::*COUNT> ze_result_t aerGetter(devInfo &d, MetricValue &out, const MetricCache &)
-{
-	const auto bdf = bdfOf(d);
-	const auto counts = bdf ? getPcieAerCounts(*bdf) : std::nullopt;
-	if (!counts) {
-		return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
-	}
-	out = xpum::compat::format("{}", (*counts).*COUNT);
-	return ZE_RESULT_SUCCESS;
-}
-
 /// The AtomicOp support of the device, or nothing when its configuration space cannot be read.
 [[nodiscard]] std::optional<PcieAtomicOps> atomicOpsOf(devInfo &d)
 {
@@ -317,50 +297,6 @@ constexpr auto LINK_WIDTH_HOST_MAX =
 				.source = MetricSource::Static,
 				.groups = MetricGroup::PCI,
 				.getter = hostMaxGetter<&PcieLinkMax::width>};
-
-constexpr auto AER_CORRECTABLE =
-	QueryMetric{// NOLINT(readability-identifier-naming)
-				.name = "pcie.errors.correctable",
-				.unit = "",
-				.description = "PCIe correctable errors the device reported since it was enumerated (AER, Linux)",
-				.source = MetricSource::Live,
-				.groups = MetricGroup::PCI,
-				.getter = aerGetter<&PcieAerCounts::correctable>};
-
-constexpr auto AER_NON_FATAL =
-	QueryMetric{// NOLINT(readability-identifier-naming)
-				.name = "pcie.errors.non_fatal",
-				.unit = "",
-				.description = "PCIe uncorrectable non-fatal errors since enumeration (AER, Linux)",
-				.source = MetricSource::Live,
-				.groups = MetricGroup::PCI,
-				.getter = aerGetter<&PcieAerCounts::nonFatal>};
-
-constexpr auto AER_FATAL = QueryMetric{// NOLINT(readability-identifier-naming)
-									   .name = "pcie.errors.fatal",
-									   .unit = "",
-									   .description = "PCIe uncorrectable fatal errors since enumeration (AER, Linux)",
-									   .source = MetricSource::Live,
-									   .groups = MetricGroup::PCI,
-									   .getter = aerGetter<&PcieAerCounts::fatal>};
-
-constexpr auto AER_REPLAY_ROLLOVER =
-	QueryMetric{// NOLINT(readability-identifier-naming)
-				.name = "pcie.errors.replay_rollovers",
-				.unit = "",
-				.description = "PCIe REPLAY_NUM rollovers since enumeration, a correctable link error (AER, Linux)",
-				.source = MetricSource::Live,
-				.groups = MetricGroup::PCI,
-				.getter = aerGetter<&PcieAerCounts::replayRollover>};
-
-constexpr auto AER_REPLAY_TIMEOUT =
-	QueryMetric{// NOLINT(readability-identifier-naming)
-				.name = "pcie.errors.replay_timeouts",
-				.unit = "",
-				.description = "PCIe replay timer timeouts since enumeration, a correctable link error (AER, Linux)",
-				.source = MetricSource::Live,
-				.groups = MetricGroup::PCI,
-				.getter = aerGetter<&PcieAerCounts::replayTimeout>};
 
 constexpr auto ATOMIC_CAPS =
 	QueryMetric{// NOLINT(readability-identifier-naming)
@@ -436,6 +372,73 @@ constexpr auto MEMORY_BAR_SIZE =
 					return ZE_RESULT_SUCCESS;
 				}};
 
+/// The CPU visible (BAR1) part of the device's local memory, read through the experimental sysman extension.
+[[nodiscard]] ze_result_t cpuVisibleMemoryOf(devInfo &d, CpuVisibleMemoryState &state)
+{
+	auto *m = d.dev->getCpuVisibleMemory();
+	return m == nullptr ? ZE_RESULT_ERROR_UNSUPPORTED_FEATURE : m->getState(state);
+}
+
+/// @p bytes in MiB.
+[[nodiscard]] double toMiB(uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); }
+
+/// The CPU visible (BAR1) size of the device local memory, which pci.bar.memory.used and
+/// pci.bar.memory.free add up to.
+constexpr auto MEMORY_BAR_CPU_VISIBLE = QueryMetric{
+	// NOLINT(readability-identifier-naming)
+	.name = "pci.bar.memory.cpu_visible",
+	.unit = "MiB",
+	.description = "CPU visible (BAR1) size of device local memory: the part of it the host can reach through "
+				   "the memory BAR. At most the device local memory, so it can be smaller than "
+				   "pci.bar.memory.size. pci.bar.memory.used and pci.bar.memory.free add up to it. N/A where the "
+				   "runtime lacks the experimental CPU visible memory extension",
+	.source = MetricSource::Live,
+	.groups = MetricGroup::PCI,
+	.getter = [](devInfo &d, MetricValue &out, const MetricCache &) -> ze_result_t {
+		CpuVisibleMemoryState state{};
+		if (const auto r = cpuVisibleMemoryOf(d, state); r != ZE_RESULT_SUCCESS) {
+			return r;
+		}
+		out = xpum::compat::format("{}", toMiB(state.sizeBytes));
+		return ZE_RESULT_SUCCESS;
+	}};
+
+constexpr auto MEMORY_BAR_USED =
+	QueryMetric{// NOLINT(readability-identifier-naming)
+				.name = "pci.bar.memory.used",
+				.unit = "MiB",
+				.description = "Device local memory in use through the CPU visible (BAR1) window. N/A where the "
+							   "runtime lacks the experimental CPU visible memory extension",
+				.source = MetricSource::Live,
+				.groups = MetricGroup::PCI,
+				.getter = [](devInfo &d, MetricValue &out, const MetricCache &) -> ze_result_t {
+					CpuVisibleMemoryState state{};
+					if (const auto r = cpuVisibleMemoryOf(d, state); r != ZE_RESULT_SUCCESS) {
+						return r;
+					}
+					out = xpum::compat::format("{}", toMiB(state.usedBytes));
+					return ZE_RESULT_SUCCESS;
+				}};
+
+constexpr auto MEMORY_BAR_FREE = QueryMetric{
+	// NOLINT(readability-identifier-naming)
+	.name = "pci.bar.memory.free",
+	.unit = "MiB",
+	.description = "Free CPU visible (BAR1) memory: pci.bar.memory.cpu_visible minus "
+				   "pci.bar.memory.used. N/A where the runtime lacks the experimental CPU visible "
+				   "memory extension",
+	.source = MetricSource::Live,
+	.groups = MetricGroup::PCI,
+	.getter = [](devInfo &d, MetricValue &out, const MetricCache &) -> ze_result_t {
+		CpuVisibleMemoryState state{};
+		if (const auto r = cpuVisibleMemoryOf(d, state); r != ZE_RESULT_SUCCESS) {
+			return r;
+		}
+		const uint64_t freeBytes = state.sizeBytes > state.usedBytes ? state.sizeBytes - state.usedBytes : 0;
+		out = xpum::compat::format("{}", toMiB(freeBytes));
+		return ZE_RESULT_SUCCESS;
+	}};
+
 constexpr auto RESIZABLE_BAR = QueryMetric{
 	// NOLINT(readability-identifier-naming)
 	.name = "pci.bar.resizable",
@@ -460,10 +463,10 @@ constexpr auto RESIZABLE_BAR = QueryMetric{
 	}};
 
 constexpr auto ALL = std::to_array<QueryMetric>({
-	BASE_CLASS,			 SUB_CLASS,		  LINK_GEN_MAX,	   LINK_WIDTH_MAX,	  LINK_GEN_CURRENT,	   LINK_WIDTH_CURRENT,
-	TX_THROUGHPUT,		 RX_THROUGHPUT,	  REPLAY_COUNTER,  RX_THROUGHPUT_KBS, TX_THROUGHPUT_KBS,   LINK_GEN_HOST_MAX,
-	LINK_WIDTH_HOST_MAX, AER_CORRECTABLE, AER_NON_FATAL,   AER_FATAL,		  AER_REPLAY_ROLLOVER, AER_REPLAY_TIMEOUT,
-	ATOMIC_CAPS,		 ATOMIC_REQUESTS, MEMORY_BAR_SIZE, RESIZABLE_BAR,
+	BASE_CLASS,			SUB_CLASS,		   LINK_GEN_MAX,		   LINK_WIDTH_MAX,	LINK_GEN_CURRENT,
+	LINK_WIDTH_CURRENT, TX_THROUGHPUT,	   RX_THROUGHPUT,		   REPLAY_COUNTER,	RX_THROUGHPUT_KBS,
+	TX_THROUGHPUT_KBS,	LINK_GEN_HOST_MAX, LINK_WIDTH_HOST_MAX,	   ATOMIC_CAPS,		ATOMIC_REQUESTS,
+	MEMORY_BAR_SIZE,	RESIZABLE_BAR,	   MEMORY_BAR_CPU_VISIBLE, MEMORY_BAR_USED, MEMORY_BAR_FREE,
 });
 
 } // namespace

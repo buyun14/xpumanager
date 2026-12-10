@@ -96,10 +96,11 @@ ze_result_t eccModeGetter(devInfo &d, MetricValue &out, const MetricCache & /*un
 		}
 	}
 	std::optional<bool> eccFlag;
+	// Only the compute runtime sets the property flag.
 	if (!sysmanState) {
 		ze_device_properties_t devProps{};
 		devProps.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
-		if (d.dev->getDevProps(d.deviceHdl, &devProps) == ZE_RESULT_SUCCESS) {
+		if (d.dev->getComputeDevProps(d.deviceHdl, &devProps) == ZE_RESULT_SUCCESS) {
 			eccFlag = (devProps.flags & ZE_DEVICE_PROPERTY_FLAG_ECC) != 0;
 		}
 	}
@@ -169,6 +170,7 @@ constexpr auto ECC_METRICS = std::to_array<QueryMetric>({
 		.description = "Current ECC state (Enabled/Disabled/Unavailable)",
 		.source = MetricSource::Static,
 		.groups = MetricGroup::ECC,
+		.readsCoreApi = true, // the core ECC flag, where Sysman reports no ECC state
 		.getter = eccModeGetter,
 	},
 	{

@@ -5,6 +5,7 @@
  */
 
 #include "parser/default_parser.h"
+#include <amclib.h>
 #include <bounded_call.h>
 #include <cmd_amc.h>
 #include <cmd_listpciinfo.h>
@@ -35,6 +36,7 @@
 #include <memory>
 #include <optional>
 #include <os.h>
+#include <privilege.h>
 #include <ranges>
 #include <string>
 #include <vector>
@@ -93,6 +95,19 @@ void onWatchdogExpiry(const xpum::watchdog::Expiry &expiry) noexcept
 		writeThreadReport();
 		exitNow(xpum::watchdog::TIMEOUT_EXIT_CODE);
 	}
+}
+
+/// The compute runtime the HAL brings up for @p mode.
+[[nodiscard]] constexpr ComputeRuntime computeRuntimeFor(DriverMode mode) noexcept
+{
+	switch (mode) {
+	case DriverMode::None:
+	case DriverMode::SysmanOnly:
+		return ComputeRuntime::Off;
+	case DriverMode::NoEngines:
+		break;
+	}
+	return ComputeRuntime::NoEngines;
 }
 
 } // namespace
@@ -161,7 +176,7 @@ void setPrintLvl(arg_struct *arg, LogLevel lvl)
  * suppressed during init unless the log level is DBG or higher.
  *
  * @param[in,out] arg          Argument structure owning the driver instance.
- * @param[in]     mode         How much of Level Zero to initialize.
+ * @param[in]     mode         How much of Level Zero to initialize, as resolve() capped it.
  * @param[in]     recoverable  A failure is not fatal: the command reaches devices without the driver.
  *
  * @retval std::nullopt  @p mode is DriverMode::None, init succeeded, or it failed for a @p recoverable command.
@@ -178,7 +193,7 @@ std::optional<int> requireDriver(arg_struct *arg, DriverMode mode, bool recovera
 	if (dbglvl < LogLevel::DBG) {
 		setPrintLvl(arg, LogLevel::NO_PRINT);
 	}
-	const ze_result_t result = arg->sm.init(mode == DriverMode::SysmanOnly);
+	const ze_result_t result = arg->sm.init(computeRuntimeFor(mode));
 	setPrintLvl(arg, dbglvl);
 
 	if (result != ZE_RESULT_SUCCESS) {
@@ -247,8 +262,12 @@ int main(int argc, char *argv[])
 	argc = static_cast<int>(timeoutOption.remaining.size());
 	argv = argvStorage.data();
 	setCommandLabel(argc > 1 ? std::string_view{argv[1]} : std::string_view{"default view"});
+	// Before the watchdog starts the first thread: the getters read it, see RunAccess.
+	setRunAccess({.held = currentPrivileges()});
 	xpum::watchdog::Watchdog watchdog{xpum::watchdog::initialTimeout(timeoutOption), onWatchdogExpiry};
 	xpum::watchdog::applyDefaultTimeout(watchdog, timeoutOption, hostGpuCount);
+	// A large AMC FRU table is read in many parts; each one is progress, not a hang.
+	amclib::setProgressHook(&xpum::watchdog::keepalive);
 
 	const ArgvView args{argv, static_cast<std::size_t>(argc)};
 	arg_struct arg;
@@ -265,8 +284,6 @@ int main(int argc, char *argv[])
 			Logger::instance().setLevel(LogLevel::ERR);
 		}
 	}
-	bool priv = PRIVILEGECHECK();
-	UNUSED_VAR(priv);
 
 	// Sync the library's log level now; Level Zero itself is brought up per
 	// command by requireDriver().

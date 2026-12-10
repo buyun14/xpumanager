@@ -9,14 +9,12 @@
 ARG BACKEND=deb
 
 # driver stack DEB package versions
-ARG IGC_CORE_VERSION=2.42.6+23070
-ARG COMPUTE_RUNTIME_RELEASE=26.40.40196.8
+ARG IGC_CORE_VERSION=2.43.9+23453
+ARG COMPUTE_RUNTIME_RELEASE=26.44.40734.8
 ARG LIBIGDGMM12_VERSION=22.10.2
 ARG LEVEL_ZERO_VERSION=1.34.0
 
 FROM golang:1.27-trixie AS builder
-
-ARG APP=list-sysman
 
 ARG IGC_CORE_VERSION
 ARG COMPUTE_RUNTIME_RELEASE
@@ -28,10 +26,10 @@ ARG CHECKSUMS_LOADER=checksums-loader.txt
 ARG CHECKSUMS_BACKEND=checksums-backend.txt
 
 # Git repo tags & commit hashes to match against them
-ARG IGSC_VERSION=V1.3.1
-ARG IGSC_COMMIT=483f0b91d4636cbdc8f0503343f858ff2da45432
-ARG METEE_VERSION=6.2.4
-ARG METEE_COMMIT=2e9390294f47c3d88590cb4a6e0293e31fd4a9db
+ARG IGSC_VERSION=V1.3.2
+ARG IGSC_COMMIT=06273c4defa44275c5ab93332499506b5a078760
+ARG METEE_VERSION=6.2.6
+ARG METEE_COMMIT=15e93551dcaffb04b71b659475f72b1664305f87
 
 WORKDIR /debs/
 COPY level-zero/$CHECKSUMS_LOADER level-zero/$CHECKSUMS_BACKEND ./
@@ -86,11 +84,11 @@ RUN mkdir /src && \
     ninja -v -C build && \
     DESTDIR=/igsc-install ninja -C build install
 
-# Build Sysman Go bindings $APP example
+# Build all Sysman Go bindings examples
 RUN --mount=type=cache,target=/go/pkg/mod/ \
     --mount=src=.,target=.,ro \
     cd examples && \
-    make build-${APP} BIN_DIR=/out/usr/local/bin
+    make build BIN_DIR=/out/usr/local/bin
 
 
 # The backend from the released DEB package (BACKEND=deb)
@@ -113,7 +111,7 @@ ARG LIBIGDGMM12_COMMIT=733c91a19baa65c40f4b1cf95a3991cc8c84d866
 ARG LEVEL_ZERO_VERSION=1.34.0
 
 # The Graphics Compiler is NOT taken from the manifest to avoid compiling it from sources, too.
-ARG IGC_CORE_VERSION=2.40.13+22418
+ARG IGC_CORE_VERSION=2.43.9+23453
 
 # SHA256 checksums for the Graphics Compiler and the Level-Zero loader packages.
 ARG CHECKSUMS_IGC=checksums-igc.txt
@@ -158,10 +156,12 @@ RUN IGC_CORE_RELEASE=${IGC_CORE_VERSION%%+*} && \
     ldconfig
 
 # Install other compute-runtime build dependencies
+# - libnl-genl-3-dev: needed by Sysman for the netlink RAS counters & events, and fabric ports
 # - libtracefs-dev: needed by Sysman for the info log extension functionality
 # - libudev-dev: needed by Sysman for the (udev) events (e.g. device attach/detach)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake \
+    libnl-genl-3-dev \
     libtracefs-dev \
     libudev-dev \
     ninja-build
@@ -203,19 +203,16 @@ FROM backend-${BACKEND} AS backend
 # The final image
 FROM ubuntu:24.04 AS final
 
-ARG APP=list-sysman
-
-# Copy $APP example, driver stack and its deps
+# Copy examples, driver stack and its deps
 COPY --from=builder /out/ /
 COPY --from=backend /backend/ /
 COPY --from=builder /igsc-install/usr/local/lib /usr/local/lib
 
-# Install Sysman deps & strace tool from distro & symlink example to entrypoint
+# Install Sysman deps & strace tool from distro
 RUN apt-get update && \
     # Sysman does not link these libs but loads them at runtime: netlink for RAS &
     # fabric metrics, tracefs for reading CPER events/logs from the kernel
     apt-get install -y libnl-genl-3-200 libtracefs1 strace && \
-    apt-get clean && rm -rf /var/lib/apt/lists/* && \
-    ln -s /usr/local/bin/${APP} /entrypoint
+    apt-get clean && rm -rf /var/lib/apt/lists/*
 
-CMD ["/entrypoint"]
+CMD ["list-sysman"]

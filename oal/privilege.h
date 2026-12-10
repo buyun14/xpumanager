@@ -1,18 +1,61 @@
 /*
  * Copyright (C) 2026 Intel Corporation
  * SPDX-License-Identifier: MIT
- *
- * What the process may do, so a value it cannot read can say what is missing.
  */
 
-#pragma once
+#ifndef OAL_PRIVILEGE_H
+#define OAL_PRIVILEGE_H
 
+#include "utility/bitmask_enum.h"
 #include <cstdint>
 #include <string>
 #include <string_view>
 
-/** A Linux capability a read can need. */
-enum class Capability : uint8_t
+/**
+ * @brief A distinct kind of privilege a command may depend on; also a set of them.
+ *
+ * Each is granted by a different mechanism, so a user can hold one and not another; combine
+ * with `|`. Capability below is a different thing: one kernel capability bit, for saying why a
+ * single value could not be read. PerfObserve, for one, is held through CAP_PERFMON or through
+ * a sysctl, while Capability::Perfmon is the bit alone.
+ */
+enum class Privilege : std::uint8_t
+{
+	NONE = 0,
+	Admin = 1U << 0,	   ///< root or the 'xpum' group: sysman writes, VF create/remove, cold reset
+	PerfObserve = 1U << 1, ///< GPU observation (OA) streams: EU metrics
+	PerfEvents = 1U << 2,  ///< system-wide perf events: the GPU PMU behind VF engine utilisation
+	ALL = Admin | PerfObserve | PerfEvents,
+};
+
+consteval bool enableBitmaskOperators(Privilege) { return true; }
+
+/**
+ * @brief The privileges in @p need that @p held does not include.
+ *
+ * @param[in] held What the user holds.
+ * @param[in] need What an invocation needs.
+ *
+ * @retval missing The difference; Privilege::NONE when @p held covers @p need.
+ */
+[[nodiscard]] constexpr Privilege missing(Privilege held, Privilege need) noexcept { return need & ~held; }
+
+/**
+ * @brief Reports which capabilities the calling process holds.
+ *
+ * Makes no driver calls, so it is safe to call before any Level Zero
+ * initialisation. A source that cannot be read counts as "not held". This is
+ * a pre-check: the kernel can still deny an operation the result says is
+ * permitted (LSMs, device node permissions).
+ *
+ * On Windows every capability is reported as held.
+ *
+ * @return The capabilities held.
+ */
+[[nodiscard]] Privilege currentPrivileges();
+
+/** A Linux capability a read can need, for saying why a value is missing. */
+enum class Capability : std::uint8_t
 {
 	SysAdmin, ///< CAP_SYS_ADMIN: PCI configuration space past its first 64 bytes, among others
 	Perfmon,  ///< CAP_PERFMON: the engine busyness counters
@@ -51,3 +94,5 @@ enum class Capability : uint8_t
  * @retval false It may not, or the file does not exist.
  */
 [[nodiscard]] bool canReadWrite(const std::string &path) noexcept;
+
+#endif // OAL_PRIVILEGE_H

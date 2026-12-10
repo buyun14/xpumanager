@@ -5,6 +5,7 @@
  */
 
 #include "cmd_smi.h"
+#include "absent.h"
 #include "cmd_ps.h"
 #include "debug.h"
 #include "fan.h"
@@ -12,6 +13,7 @@
 #include "metrics_registry.h"
 #include "os.h"
 #include "power.h"
+#include "privilege.h"
 #include "temperature.h"
 #include <enginegroup.h>
 #include "table_builder.h"
@@ -150,7 +152,6 @@ struct SmiDeviceSample
 {
 	SmiDeviceStats stats;
 	std::vector<psInfo> procs;
-	std::optional<uint64_t> selfMemKiB; ///< this process's own memory on the device, if listed
 };
 
 } // namespace
@@ -170,7 +171,6 @@ void cmdSmi::collectStaticProps(SmiDeviceStats &stats, devInfo *di)
 	ze_device_properties_t zeDevProp = {};
 	if (dev->getDevProps(di->deviceHdl, &zeDevProp) == ZE_RESULT_SUCCESS) {
 		stats.name = zeDevProp.name;
-		stats.eccEnabled = (zeDevProp.flags & ZE_DEVICE_PROPERTY_FLAG_ECC) != 0;
 	} else {
 		zes_device_properties_t zesDevPropFallback = {};
 		if (dev->zesGetDevProps(di->zesDeviceHdl, &zesDevPropFallback) == ZE_RESULT_SUCCESS) {
@@ -193,7 +193,21 @@ void cmdSmi::collectStaticProps(SmiDeviceStats &stats, devInfo *di)
 		// zes_device_properties_t embeds the same core properties, so use them as a fallback.
 		if (stats.name.empty()) {
 			stats.name = zesDevProp.core.name;
-			stats.eccEnabled = (zesDevProp.core.flags & ZE_DEVICE_PROPERTY_FLAG_ECC) != 0;
+		}
+	}
+
+	// Sysman's ECC state is the truth; the core property flag, which only the compute runtime
+	// sets, is the fallback.
+	if (zes_device_ecc_properties_t ecc{}; dev->getECC()->getState(di->zesDeviceHdl, &ecc) == ZE_RESULT_SUCCESS &&
+										   ecc.currentState != ZES_DEVICE_ECC_STATE_UNAVAILABLE) {
+		stats.eccEnabled = ecc.currentState == ZES_DEVICE_ECC_STATE_ENABLED;
+	} else {
+		ze_device_properties_t flagProps{};
+		if (const ze_result_t flagResult = dev->getComputeDevProps(di->deviceHdl, &flagProps);
+			flagResult == ZE_RESULT_SUCCESS) {
+			stats.eccEnabled = (flagProps.flags & ZE_DEVICE_PROPERTY_FLAG_ECC) != 0;
+		} else {
+			stats.eccUnknown = forText(absentFor(flagResult));
 		}
 	}
 
@@ -277,9 +291,8 @@ void cmdSmi::collectMemory(SmiDeviceStats &stats, devInfo *di)
 /**
  * @brief Read the sustained power limit (TDP) for the device.
  *
- * Priority: SUSTAINED → BURST → PEAK → UNKNOWN.
- * Arc/Intel drivers often report the TDP as UNKNOWN level; accept it as a
- * fallback so the display isn't always blank on those devices.
+ * The card domain's sustained limit, otherwise its burst limit, as power.limit
+ * reports it; see power::findReportedLimit().
  */
 void cmdSmi::collectPowerTdp(SmiDeviceStats &stats, devInfo *di)
 {
@@ -289,39 +302,9 @@ void cmdSmi::collectPowerTdp(SmiDeviceStats &stats, devInfo *di)
 		return;
 	}
 
-	std::vector<PowerLimitExt> limits;
-	if (powerHandler->getLimitsExt(limits) != ZE_RESULT_SUCCESS || limits.empty()) {
-		return;
-	}
-
-	// Assign scores: lower = higher priority
-	auto levelPriority = [](zes_power_level_t lvl) -> int {
-		switch (lvl) {
-		case ZES_POWER_LEVEL_SUSTAINED:
-			return 0;
-		case ZES_POWER_LEVEL_BURST:
-			return 1;
-		case ZES_POWER_LEVEL_PEAK:
-			return 2;
-		case ZES_POWER_LEVEL_UNKNOWN:
-			return 3;
-		default:
-			return 4;
-		}
-	};
-
-	const PowerLimitExt *best = nullptr;
-	for (const auto &lim : limits) {
-		if (lim.limitMw == 0) {
-			continue;
-		}
-		if (best == nullptr || levelPriority(lim.level) < levelPriority(best->level)) {
-			best = &lim;
-		}
-	}
-
-	if (best != nullptr) {
-		stats.powerTdpW = static_cast<double>(best->limitMw) / 1000.0;
+	PowerLimitExt limit{};
+	if (powerHandler->getReportedLimit(std::nullopt, limit) == ZE_RESULT_SUCCESS) {
+		stats.powerTdpW = static_cast<double>(limit.limitMw) / 1000.0;
 	}
 }
 
@@ -642,7 +625,7 @@ TableBuilder cmdSmi::buildGpuTable(const std::vector<SmiDeviceStats> &devStats, 
 		}
 
 		std::string bdfLine = xpum::compat::format("{:<16}  Off", s.pciBdf);
-		std::string eccLine = s.eccEnabled ? "Enabled" : "Disabled";
+		std::string eccLine = s.eccEnabled ? (*s.eccEnabled ? "Enabled" : "Disabled") : s.eccUnknown;
 
 		// Row 2: live telemetry per column
 		std::string tempStr = s.tempValid ? xpum::compat::format("{:.0f}C", s.gpuTempC) : "N/A";
@@ -727,6 +710,30 @@ TableBuilder cmdSmi::buildProcessTable(const std::vector<devInfo> &deviceList,
 
 // ── cmds interface ───────────────────────────────────────────────────────────
 
+/**
+ * @brief The one line telling an unprivileged user why readings are missing.
+ *
+ * Root-only telemetry sources are unreadable for every device alike, so this is said once
+ * for the whole view rather than once per device. Fan is left out: many cards have none.
+ *
+ * @param devStats   Stats of every device shown.
+ * @param privileged Whether xpu-smi runs with Privilege::Admin (root or the 'xpum' group).
+ * @return The note, newline-terminated; empty when @p privileged or nothing reads N/A.
+ */
+std::string cmdSmi::privilegeNote(const std::vector<SmiDeviceStats> &devStats, bool privileged)
+{
+	if (privileged) {
+		return {};
+	}
+	const bool anyNa = std::ranges::any_of(
+		devStats, [](const SmiDeviceStats &s) { return !s.tempValid || !s.powerValid || !s.memValid || !s.utilValid; });
+	if (!anyNa) {
+		return {};
+	}
+	return "Note: Some readings may be unavailable (N/A) without root privileges. Run xpu-smi as root for full "
+		   "information.\n";
+}
+
 void cmdSmi::help(HELP helpType)
 {
 	// cmdSmi is not listed as a subcommand — it runs automatically when no args are given.
@@ -778,6 +785,10 @@ std::pair<ze_result_t, std::string> cmdSmi::collectAndRender(arg_struct *args)
 	const ProcessFacts processFacts{devPciAddrs(deviceList)};
 	fdinfo::DeviceSnapshots fdBefore;
 	if (captureFdinfo) {
+		// Without the compute runtime's own client, an idle GPU would have no fdinfo at all.
+		for (const devInfo &di : deviceList) {
+			fdinfo::registerClient(devPciAddr(di));
+		}
 		fdBefore = fdinfo::captureAll();
 	}
 	const auto fdWindowEnd = std::chrono::steady_clock::now() + SMI_SAMPLE_WINDOW;
@@ -796,7 +807,7 @@ std::pair<ze_result_t, std::string> cmdSmi::collectAndRender(arg_struct *args)
 			collectTemperature(sample.stats, &di);
 			collectMemory(sample.stats, &di);
 			collectPowerTdp(sample.stats, &di);
-			if (cmdPs::getProcessList(&di, sample.procs, &sample.selfMemKiB) != ZE_RESULT_SUCCESS) {
+			if (cmdPs::getProcessList(&di, sample.procs) != ZE_RESULT_SUCCESS) {
 				sample.procs.clear();
 			}
 
@@ -820,7 +831,7 @@ std::pair<ze_result_t, std::string> cmdSmi::collectAndRender(arg_struct *args)
 	devStats.reserve(deviceList.size());
 	procsPerDevice.reserve(deviceList.size());
 	for (std::size_t i = 0; i < samples.size(); ++i) {
-		auto [stats, procs, selfMemKiB] = samples[i].get();
+		auto [stats, procs] = samples[i].get();
 		if (captureFdinfo) {
 			const std::string pci = devPciAddr(deviceList[i]);
 			const auto &before = fdinfo::snapshotsFor(fdBefore, pci);
@@ -829,7 +840,8 @@ std::pair<ze_result_t, std::string> cmdSmi::collectAndRender(arg_struct *args)
 				applyFdinfoUtil(stats, fdinfo::aggregateDeviceUtil(before, after));
 			}
 			if (!showAll) {
-				cmdPs::dropIdleRuntimeContexts(procs, 0, before, after, selfMemKiB, processFacts);
+				cmdPs::dropIdleRuntimeContexts(procs, 0, before, after, processFacts,
+											   static_cast<uint64_t>(stats.memTotalMiB * 1024.0));
 			}
 		}
 		devStats.push_back(std::move(stats));
@@ -840,7 +852,8 @@ std::pair<ze_result_t, std::string> cmdSmi::collectAndRender(arg_struct *args)
 	TableBuilder gpuTable = buildGpuTable(devStats, lzVersion);
 	TableBuilder procTable = buildProcessTable(deviceList, procsPerDevice);
 	procTable.padToWidth(gpuTable.getTotalWidth());
-	return {result, gpuTable.toString() + "\n" + procTable.toString() + "\n"};
+	return {result, gpuTable.toString() + "\n" + procTable.toString() + "\n" +
+						privilegeNote(devStats, hasAny(currentPrivileges(), Privilege::Admin))};
 }
 
 /**

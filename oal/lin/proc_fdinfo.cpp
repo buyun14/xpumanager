@@ -5,6 +5,7 @@
  */
 
 #include "../proc_fdinfo.h"
+#include "../process_platform.h"
 
 #include <algorithm>
 #include <array>
@@ -13,12 +14,16 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string_view>
 #include <unordered_set>
 #include <unistd.h>
 #include <utility>
+#include <fcntl.h>
 #include <zes_api.h>
 
 namespace fdinfo {
@@ -504,10 +509,12 @@ std::unordered_map<uint32_t, uint64_t> lifetimeBusyNs(const std::vector<ProcessS
 
 		double busyNs = 0.0;
 		bool known = true;
+		bool haveBusyCounter = false;
 		for (const auto &[eng, acnt] : snap.engines) {
 			if (!acnt.hasBusy) {
 				continue;
 			}
+			haveBusyCounter = true;
 			if (acnt.totalCycles == 0) {
 				busyNs += static_cast<double>(acnt.cycles); // i915: already ns
 				continue;
@@ -521,7 +528,7 @@ std::unordered_map<uint32_t, uint64_t> lifetimeBusyNs(const std::vector<ProcessS
 			const auto dTotal = static_cast<double>(acnt.totalCycles - bit2->second.totalCycles);
 			busyNs += static_cast<double>(acnt.cycles) * wallDelta / dTotal;
 		}
-		if (known) {
+		if (known && haveBusyCounter) {
 			result[snap.pid] = static_cast<uint64_t>(busyNs);
 		}
 	}
@@ -717,6 +724,37 @@ std::unordered_map<std::string, uint32_t> engineCountsPerClass(const std::string
 		}
 	}
 	return counts;
+}
+
+RegisteredClient::RegisteredClient(const std::string &pciAddr)
+{
+	for (const std::string &node : deviceNodesForBdf(pciAddr)) {
+		if (std::string_view{node}.substr(node.rfind('/') + 1).starts_with("renderD")) {
+			fd = ::open(node.c_str(), O_RDWR | O_CLOEXEC);
+			return;
+		}
+	}
+}
+
+void registerClient(const std::string &pciAddr)
+{
+	// Never destroyed: a sampling thread still running while the process exits may call this.
+	// The clients' fds close with the process.
+	static auto &lock = *new std::mutex;
+	static auto &clients = *new std::map<std::string, std::unique_ptr<const RegisteredClient>, std::less<>>;
+	const std::lock_guard guard{lock};
+	// Constructed before it is inserted, so a client that throws leaves no entry behind.
+	if (!clients.contains(pciAddr)) {
+		auto client = std::make_unique<const RegisteredClient>(pciAddr);
+		clients.emplace(pciAddr, std::move(client));
+	}
+}
+
+RegisteredClient::~RegisteredClient()
+{
+	if (fd >= 0) {
+		::close(fd);
+	}
 }
 
 } // namespace fdinfo

@@ -7,6 +7,7 @@
 #ifndef _CMD_SMI_H
 #define _CMD_SMI_H
 
+#include <optional>
 #include "proc_fdinfo.h"
 #include "cmds.h"
 #include "cmd_ps.h"
@@ -46,7 +47,8 @@ struct SmiDeviceStats
 	std::string kmdVersion;
 
 	// Static properties
-	bool eccEnabled = false;
+	std::optional<bool> eccEnabled; ///< nullopt when no source can tell
+	std::string eccUnknown{"N/A"};	///< What to show when eccEnabled is nullopt, e.g. "N/A (needs zeInit)"
 
 	// Fan
 	int32_t fanSpeedPct = -1;
@@ -100,6 +102,7 @@ public:
 	[[nodiscard]] static TableBuilder buildGpuTable(const std::vector<SmiDeviceStats> &devStats,
 													const std::string &lzVersion);
 	static void applyFdinfoUtil(SmiDeviceStats &stats, const ProcUtil &util);
+	[[nodiscard]] static std::string privilegeNote(const std::vector<SmiDeviceStats> &devStats, bool privileged);
 
 private:
 	static void collectStaticProps(SmiDeviceStats &stats, devInfo *dev);

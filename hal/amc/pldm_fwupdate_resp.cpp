@@ -85,8 +85,10 @@ uint8_t pldm::fwUpdateResp(uint8_t cmd, uint8_t id)
 	case GET_FIRMWARE_PARAMETERS:
 		ret = pldmFwUpdateRespPayload(cmd, id);
 		if (ret == PLDM_SUCCESS) {
-			// The response is longer than respPayload; parseFwParamResponse() walks the full payload.
+			// The response is longer than respPayload; parseFwParamResponse() walks the full payload for the
+			// version, and the component table is kept for the SVN state (getSvnState())
 			mFwParamRawData = mFwuRxPayload;
+			mFwParamTable = amcParseFwParamTable(mFwParamRawData);
 		}
 		break;
 
@@ -308,6 +310,18 @@ uint8_t pldm::fwUpdUpdateComponentResp()
 	if ((mUpdComp.updateoptionflags & FWU_FORCEUPDATE) && !(flagsEnabled & FWU_FORCEUPDATE)) {
 		DBG("FWU : Force update was requested but the FD did not enable it (UpdateOptionFlagsEnabled 0x{:08x})\n",
 			flagsEnabled);
+	}
+	if (mUpdComp.updateoptionflags & FWU_SVN_DELAYED_UPDATE) {
+		if (flagsEnabled & FWU_SVN_DELAYED_UPDATE) {
+			DBG("FWU : SVN update of component 0x{:04x} delayed\n", mUpdComp.id);
+		} else {
+			// What the FD then does with the SVN is up to it; an AMC commits it only on UpdateSecurityRevision
+			DBG("FWU : AMC of GPU {} did not enable the Security Revision Number Delayed Update for component "
+				"0x{:04x} (UpdateOptionFlagsEnabled 0x{:08x})\n",
+				mGpuBdf, mUpdComp.id, flagsEnabled);
+		}
+		DBG("FWU : UpdateComponent response payload:\n");
+		hexdump(mFwuRxPayload.data(), static_cast<unsigned int>(mFwuRxPayload.size()));
 	}
 
 	mFwuEstTimeBeforeReqFwDataSec =

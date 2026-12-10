@@ -5,6 +5,7 @@
  */
 
 #include "cmd_topology.h"
+#include "absent.h"
 #include "debug.h"
 #include <CLI/CLI.hpp>
 #include "printer.h"
@@ -95,7 +96,7 @@ static void appendLegend(std::vector<helpCmd> &helpList,
 }
 
 // A bare `topology` prints help without touching a device;
-// run() and driverMode() both use this so they cannot disagree.
+// run() and needs() both use this so they cannot disagree.
 [[nodiscard]] bool printsHelpOnly(std::span<char *const> cmdArgs) { return cmdArgs.empty(); }
 } // namespace
 
@@ -269,6 +270,13 @@ void TopologyTextPrinter::print(nlohmann::ordered_json *jsonObj)
 
 	if (const auto msg = jsonObj->value("message", ""); !msg.empty()) {
 		PRINT("{}", xpum::compat::format("{}\n", msg).c_str());
+		return;
+	}
+
+	// A P2P matrix the run could not query: its absent value, with the reason.
+	if (const auto it = jsonObj->find("unavailable"); it != jsonObj->end() && it->is_string()) {
+		PRINT("P2P {}: {}\n", jsonObj->value("p2p_capability", std::string{}),
+			  forText(it->get_ref<const std::string &>()));
 		return;
 	}
 
@@ -1017,6 +1025,21 @@ ze_result_t cmdTopology::buildP2PMatrix(arg_struct *args, P2PCapability capabili
 	}
 
 	const auto deviceCount = deviceList.size();
+	const std::string capKey{capabilityKey(capability)};
+
+	// Every capability but fabric connectivity is a compute runtime query.
+	const bool computeRuntimeAbsent =
+		std::ranges::any_of(deviceList, [](const devInfo &d) { return d.deviceHdl == nullptr; });
+	if (capability != P2PCapability::Fabric && computeRuntimeAbsent) {
+		// The document keeps its shape, with nothing in it; "unavailable" says the matrix is absent.
+		*jsonObj = {{"p2p", true},
+					{"p2p_capability", capKey},
+					{"headers", nlohmann::ordered_json::array()},
+					{"matrix", nlohmann::ordered_json::array()},
+					{"p2p_list", nlohmann::ordered_json::array()},
+					{"unavailable", absentFor(ZE_RESULT_ERROR_UNINITIALIZED)}};
+		return ZE_RESULT_SUCCESS;
+	}
 
 	// Pre-collect fabric port data only for the "n" capability to avoid redundant
 	// ZES calls for the other capability types.
@@ -1030,8 +1053,6 @@ ze_result_t cmdTopology::buildP2PMatrix(arg_struct *args, P2PCapability capabili
 	headers.reserve(deviceCount);
 	std::ranges::transform(deviceList, std::back_inserter(headers),
 						   [](const devInfo &d) { return xpum::compat::format("GPU {}", d.index); });
-
-	const std::string capKey{capabilityKey(capability)};
 
 	std::vector<nlohmann::ordered_json> matrixData;
 	std::vector<nlohmann::ordered_json> p2pList;
@@ -1109,17 +1130,76 @@ ze_result_t cmdTopology::showP2PMatrix(bool useJson, P2PCapability capability)
 	return result;
 }
 
+namespace {
+
+using TopologyCmdMap = std::unordered_map<topologyCmdType, TopologyCmdStruct>;
+
+/// Clears @p cmds and declares topology's options on @p sub, bound into it. run() and needs() share it.
+void declareOptions(CLI::App &sub, TopologyCmdMap &cmds, std::string &xmlFile)
+{
+	for (auto &[k, v] : cmds) {
+		v.enabled = false;
+		v.val.clear();
+	}
+	sub.set_help_flag("-h,--help", "Print this help message and exit");
+	sub.add_flag("-j,--json", cmds[topologyCmdType::TOPOLOGY_JSON].enabled, "Output in JSON format");
+	sub.add_option("-d,--device,--id", cmds[topologyCmdType::TOPOLOGY_DEVICE].val,
+				   "Device index or BDF address, comma-separated for multiple (e.g. 0,1)")
+		->each([&cmds](const std::string &) { cmds[topologyCmdType::TOPOLOGY_DEVICE].enabled = true; });
+	sub.add_option("-f,--file", cmds[topologyCmdType::TOPOLOGY_FILE].val, "Output XML file path")
+		->each([&cmds, &xmlFile](const std::string &val) {
+			cmds[topologyCmdType::TOPOLOGY_FILE].enabled = true;
+			xmlFile = val;
+		});
+	sub.add_flag("-m,--matrix", cmds[topologyCmdType::TOPOLOGY_MATRIX].enabled, "Show topology matrix");
+	sub.add_option("--p2p", cmds[topologyCmdType::TOPOLOGY_P2P].val,
+				   "P2P capability matrix (r=read, w=write, n=fabric/MDF, a=atomics, p=pcie)")
+		->each([&cmds](const std::string &) { cmds[topologyCmdType::TOPOLOGY_P2P].enabled = true; });
+}
+
+} // namespace
+
 /**
- * @brief A bare `topology` only prints help; every action queries devices.
+ * @brief Only the P2P matrix needs the compute runtime; a bare `topology` prints help.
+ *
+ * zeDeviceCanAccessPeer and zeDeviceGetP2PProperties have no sysman
+ * equivalent; the topology itself comes from hwloc and sysman.
  *
  * @param[in] cmdArgs  argv tokens after the subcommand name.
  *
- * @retval DriverMode::None  @p cmdArgs is empty.
- * @retval DriverMode::Full  Otherwise.
+ * @retval {.driver = DriverMode::None}  @p cmdArgs is empty, does not parse, or --p2p without -m names no
+ *                                       P2P capability.
+ * @retval {}                            -m, which run() acts on before --p2p.
+ * @retval {.driver = DriverMode::NoEngines}  --p2p, except --p2p n (fabric), which sysman reports.
+ *                                           The P2P queries need zeInit but no engine.
+ * @retval {}                            Otherwise.
  */
-DriverMode cmdTopology::driverMode(std::span<char *const> cmdArgs) const
+CommandPlan cmdTopology::needs(std::span<char *const> cmdArgs) const
 {
-	return printsHelpOnly(cmdArgs) ? DriverMode::None : DriverMode::Full;
+	if (printsHelpOnly(cmdArgs)) {
+		return {.driver = DriverMode::None};
+	}
+	TopologyCmdMap parsed = topologyCmds;
+	std::string xmlFile;
+	CLI::App sub;
+	declareOptions(sub, parsed, xmlFile);
+	if (!parsesCleanly(sub, cmdArgs)) {
+		return {.driver = DriverMode::None};
+	}
+	// run() gives -m precedence over --p2p; the plan follows the action run() takes.
+	if (parsed[topologyCmdType::TOPOLOGY_MATRIX].enabled) {
+		return {};
+	}
+	if (parsed[topologyCmdType::TOPOLOGY_P2P].enabled) {
+		const auto cap = parseP2PCapability(parsed[topologyCmdType::TOPOLOGY_P2P].val);
+		if (!cap) {
+			return {.driver = DriverMode::None};
+		}
+		if (*cap != P2PCapability::Fabric) {
+			return {.driver = DriverMode::NoEngines};
+		}
+	}
+	return {};
 }
 
 /**
@@ -1168,27 +1248,8 @@ int cmdTopology::run(arg_struct *args)
 	std::vector<devInfo> deviceList;
 	ze_result_t result;
 
-	// Reset all cmd states before parsing
-	for (auto &[k, v] : topologyCmds) {
-		v.enabled = false;
-		v.val.clear();
-	}
-
 	CLI::App sub{"Show GPU topology information", "topology"};
-	sub.set_help_flag("-h,--help", "Print this help message and exit");
-	sub.add_flag("-j,--json", topologyCmds[topologyCmdType::TOPOLOGY_JSON].enabled, "Output in JSON format");
-	sub.add_option("-d,--device,--id", topologyCmds[topologyCmdType::TOPOLOGY_DEVICE].val,
-				   "Device index or BDF address, comma-separated for multiple (e.g. 0,1)")
-		->each([&](const std::string &) { topologyCmds[topologyCmdType::TOPOLOGY_DEVICE].enabled = true; });
-	sub.add_option("-f,--file", topologyCmds[topologyCmdType::TOPOLOGY_FILE].val, "Output XML file path")
-		->each([&](const std::string &val) {
-			topologyCmds[topologyCmdType::TOPOLOGY_FILE].enabled = true;
-			xmlFilename = val;
-		});
-	sub.add_flag("-m,--matrix", topologyCmds[topologyCmdType::TOPOLOGY_MATRIX].enabled, "Show topology matrix");
-	sub.add_option("--p2p", topologyCmds[topologyCmdType::TOPOLOGY_P2P].val,
-				   "P2P capability matrix (r=read, w=write, n=fabric/MDF, a=atomics, p=pcie)")
-		->each([&](const std::string &) { topologyCmds[topologyCmdType::TOPOLOGY_P2P].enabled = true; });
+	declareOptions(sub, topologyCmds, xmlFilename);
 
 	try {
 		sub.parse(args->argc - 1, args->argv + 1);

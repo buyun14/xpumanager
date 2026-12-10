@@ -18,6 +18,7 @@ hal_core_sources = files(
   'memory.cpp',
   'memory_vendor.cpp',
   'metric.cpp',
+  'oem_serial.cpp',
   'pci.cpp',
   'power.cpp',
   'process.cpp',
@@ -52,8 +53,8 @@ if extensions_enabled
   hal_core_sources += hal_core_extension_sources
   extensions_inc_dirs = [hal_core_extension_inc]
 else
+  hal_core_sources += files('cpu_visible_memory.cpp')
   hal_core_sources += files('offline_page.cpp')
-  hal_core_sources += files('powerexp.cpp')
 endif
 hal_core_sources += files('cperlog.cpp')
 
@@ -155,6 +156,19 @@ if get_option('with_tests')
   )
   test('bounded_call_tests', bounded_call_test)
 
+  # Pure logic: the NOT_READY retry and the choice of the reported power limit; no GPU.
+  power_limit_test = executable(
+    'power_limit_test',
+    files('test/power_limit_test.cpp'),
+    include_directories: [global_inc, hal_core_inc, oal_inc_dirs],
+    link_with: libxpum_static,
+    dependencies: [doctest_dep, levelzero_dep, igsc_dep, nlohmann_json_dep],
+    link_args: is_linux ? ['-pie'] : [],
+    build_by_default: true,
+    install: false,
+  )
+  test('power_limit_tests', power_limit_test)
+
   # Defines the RAS entry points itself, so it runs without a GPU.
   ras_test = executable(
     'ras_test',
@@ -182,6 +196,22 @@ if get_option('with_tests')
   test('memory_tests', memory_test)
   message('Memory unit tests enabled')
 
+  # The extensions build of the CPU visible (BAR1) memory. Defines the Level Zero entry points it
+  # calls itself, so it runs without a GPU.
+  if extensions_enabled
+    cpu_visible_memory_test = executable(
+      'cpu_visible_memory_test',
+      files('test/cpu_visible_memory_test.cpp'),
+      include_directories: [global_inc, hal_core_inc, oal_inc_dirs] + extensions_inc_dirs,
+      link_with: libxpum_static,
+      dependencies: [doctest_dep, levelzero_dep, igsc_dep, nlohmann_json_dep],
+      link_args: is_linux ? ['-pie'] : [],
+      build_by_default: true,
+      install: false,
+    )
+    test('cpu_visible_memory_tests', cpu_visible_memory_test)
+  endif
+
   enginegroup_test = executable(
     'enginegroup_test',
     files('test/enginegroup_test.cpp'),
@@ -194,6 +224,18 @@ if get_option('with_tests')
   )
   test('enginegroup_tests', enginegroup_test)
   message('Engine group unit tests enabled')
+
+  amc_lease_test = executable(
+    'amc_lease_test',
+    files('../amc/test/amc_lease_test.cpp'),
+    include_directories: [global_inc, hal_core_inc, oal_inc_dirs, include_directories('../amc')],
+    link_with: libxpum_static,
+    dependencies: [doctest_dep, levelzero_dep, igsc_dep, nlohmann_json_dep],
+    link_args: is_linux ? ['-pie'] : [],
+    build_by_default: true,
+    install: false,
+  )
+  test('amc_lease_tests', amc_lease_test, timeout: 60)
 
   if is_linux
     gscupd_test = executable(

@@ -5,6 +5,7 @@
  */
 
 #include "cmd_config.h"
+#include "absent.h"
 #include "printer.h"
 #include "debug.h"
 #include <CLI/CLI.hpp>
@@ -24,7 +25,6 @@
 #include <frequency.h>
 #include <nlohmann/json.hpp>
 #include <power.h>
-#include <powerexp.h>
 #include <scheduler.h>
 #include <standby.h>
 #include <stdexcept>
@@ -124,7 +124,7 @@ static std::unordered_map<configCmdType, configCmdStruct> configCmds = {
 	{configCmdType::FANCURVE, {.func = &cmdConfig::setFanCurve}},
 	{configCmdType::FANCURVERPM, {.func = &cmdConfig::setFanCurveRpm}},
 	{configCmdType::FANID, {}},
-	{configCmdType::COLDRESET, {.func = &cmdConfig::coldResetDevice}},
+	{configCmdType::COLDRESET, {.func = &cmdConfig::coldResetDevice, .required = Privilege::Admin}},
 	{configCmdType::IGNORE_GPU_USER_PROCESSES, {}},
 	{configCmdType::FORCE_RESET_GPUS, {}},
 	{configCmdType::POWERTYPE, {}},
@@ -350,8 +350,8 @@ static std::string eccStateToString(zes_device_ecc_state_t state)
  * @brief Gets current and pending memory ECC states for a device.
  *
  * @param[in] d Device information.
- * @param[out] current Current ECC state string.
- * @param[out] pending Pending ECC state string.
+ * @param[out] current Current ECC state string; an absent value (see absent.h) when unknown.
+ * @param[out] pending Pending ECC state string; likewise.
  */
 static void getMemoryEccStates(devInfo *d, std::string &current, std::string &pending)
 {
@@ -368,12 +368,17 @@ static void getMemoryEccStates(devInfo *d, std::string &current, std::string &pe
 		}
 	}
 
+	// The property flag is the fallback; only the compute runtime sets it.
 	auto zeDevProp = ze_device_properties_t{};
-	if (d->dev->getDevProps(d->deviceHdl, &zeDevProp) == ZE_RESULT_SUCCESS) {
-		const std::string fallback = (zeDevProp.flags & ZE_DEVICE_PROPERTY_FLAG_ECC) ? "enabled" : "disabled";
-		current = fallback;
-		pending = fallback;
+	const ze_result_t flagResult = d->dev->getComputeDevProps(d->deviceHdl, &zeDevProp);
+	if (flagResult != ZE_RESULT_SUCCESS) {
+		current = absentFor(flagResult);
+		pending = current;
+		return;
 	}
+	const std::string fallback = (zeDevProp.flags & ZE_DEVICE_PROPERTY_FLAG_ECC) ? "enabled" : "disabled";
+	current = fallback;
+	pending = fallback;
 }
 
 /**
@@ -434,13 +439,26 @@ static std::string getStandbyMode(devInfo *d, uint32_t tileId)
 }
 
 /**
+ * @brief Sets a configuration command option value and enabled state.
+ *
+ * @param[in] type Configuration option key.
+ * @param[in] val Option value string.
+ * @param[in] enabled Whether the option is enabled.
+ */
+void cmdConfig::setConfigOption(configCmdType type, std::string val, bool enabled)
+{
+	configCmds[type].val = std::move(val);
+	configCmds[type].enabled = enabled;
+}
+
+/**
  * @brief Builds JSON string for device configuration output.
  *
  * @param[in] d Device information.
  * @param[in] indent Base indentation size.
  * @return std::string JSON-formatted configuration.
  */
-static std::string buildDeviceConfigJson(devInfo *d, size_t indent)
+std::string cmdConfig::buildDeviceConfigJson(devInfo *d, size_t indent)
 {
 	std::string eccCurrent;
 	std::string eccPending;
@@ -454,8 +472,7 @@ static std::string buildDeviceConfigJson(devInfo *d, size_t indent)
 	int plCardPeak = 0;
 	std::string powerValidRange;
 	power *pwr = d->dev->getPower();
-	powerExp *pwrExp = d->dev->getPowerExp();
-	if (!pwrExp->isPowerExpEnabled() && pwr != nullptr) {
+	if (pwr != nullptr) {
 		std::map<zes_power_domain_t, std::map<zes_power_level_t, int32_t>> domainLimits;
 		pwr->getDomainLimits(domainLimits);
 
@@ -479,17 +496,6 @@ static std::string buildDeviceConfigJson(devInfo *d, size_t indent)
 		plPackagePeak = getLimitW(ZES_POWER_DOMAIN_PACKAGE, ZES_POWER_LEVEL_PEAK);
 
 		pwr->getMaxPowerLimit(powerValidRange);
-	} else if (pwrExp->isPowerExpEnabled()) {
-		std::vector<power_limits_exp_t> powerLimits;
-		if (pwrExp->getPowerLimits(powerLimits) == ZE_RESULT_SUCCESS) {
-			for (const auto &limits : powerLimits) {
-				if (limits.domain == ZES_POWER_DOMAIN_CARD) {
-					plCardSustain = mwToW(limits.limit);
-				} else if (limits.domain == ZES_POWER_DOMAIN_PACKAGE) {
-					plPackageSustain = mwToW(limits.limit);
-				}
-			}
-		}
 	}
 
 	uint32_t tileCount = 0;
@@ -504,8 +510,8 @@ static std::string buildDeviceConfigJson(devInfo *d, size_t indent)
 
 	nlohmann::ordered_json deviceJson;
 	deviceJson["device_id"] = d->index;
-	deviceJson["memory_ecc_current_state"] = eccCurrent;
-	deviceJson["memory_ecc_pending_state"] = eccPending;
+	deviceJson["memory_ecc_current_state"] = forData(eccCurrent);
+	deviceJson["memory_ecc_pending_state"] = forData(eccPending);
 	deviceJson["pl_card_sustain"] = plCardSustain;
 	deviceJson["pl_card_burst"] = plCardBurst;
 	deviceJson["pl_card_peak"] = plCardPeak;
@@ -775,8 +781,9 @@ void cmdConfig::help(HELP helpType)
 				"When SR-IOV is disabled, please add \"pci=realloc=on\" into Linux kernel command line parameters"));
 	helpList.push_back(helpCmd(HEADING, "--coldreset                 Cold reset device via PCIe slot power cycle"));
 	helpList.push_back(helpCmd(SUB_HEADING, "Device must be addressed by PCI BDF (e.g. 0000:4d:00.0), not by device "
-											"ID. Aborts if processes are using the GPU or if other devices share "
-											"the PCIe slot. Override with the flags below."));
+											"ID. The PCIe slot must support power control. Aborts if processes are "
+											"using the GPU or if other devices share the PCIe slot; override these "
+											"two checks with the flags below."));
 	helpList.push_back(
 		helpCmd(HEADING, "--ignore-gpu-user-processes Proceed with --coldreset even if processes have the GPU open."));
 	helpList.push_back(
@@ -876,8 +883,8 @@ void cmdConfig::displayDeviceConfig(devInfo *d)
 	std::string eccCurrent;
 	std::string eccPending;
 	getMemoryEccStates(d, eccCurrent, eccPending);
-	table.addRow("", "", "  Current: " + eccCurrent);
-	table.addRow("", "", "  Pending: " + eccPending);
+	table.addRow("", "", "  Current: " + forText(eccCurrent));
+	table.addRow("", "", "  Pending: " + forText(eccPending));
 
 	// PCIe Gen4 Downgrade (if available - this may not be available on all platforms)
 	// TODO: Check if there's a sysman API for this
@@ -1541,25 +1548,6 @@ ze_result_t cmdConfig::setPowerLimit(devInfo *d)
 	}
 
 	uint32_t limitMw = wToMw(powerLimit);
-	ze_result_t result = ZE_RESULT_ERROR_UNKNOWN;
-
-	powerExp *pwrExp = d->dev->getPowerExp();
-	if (pwrExp != nullptr && pwrExp->isPowerExpEnabled()) {
-		result = pwrExp->setPowerLimit(limitMw);
-		if (result == ZE_RESULT_SUCCESS) {
-			PRINT("Succeeded in setting the power limit to {} W on GPU {}\n", powerLimit, d->index);
-		}
-		return result;
-	}
-
-	// Query available power domains and levels
-	std::map<zes_power_domain_t, std::map<zes_power_level_t, int32_t>> domainLimits;
-	pwr->getDomainLimits(domainLimits);
-
-	if (domainLimits.empty()) {
-		ERR("Error: No power domains available on device.\n");
-		return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
-	}
 
 	// Determine power type if specified
 	std::string powerType = configCmds[configCmdType::POWERTYPE].val;
@@ -1577,7 +1565,6 @@ ze_result_t cmdConfig::setPowerLimit(devInfo *d)
 	};
 
 	zes_power_level_t targetLevel = ZES_POWER_LEVEL_SUSTAINED;
-
 	if (!powerType.empty()) {
 		if (powerType == "sustain") {
 			targetLevel = ZES_POWER_LEVEL_SUSTAINED;
@@ -1589,7 +1576,18 @@ ze_result_t cmdConfig::setPowerLimit(devInfo *d)
 			ERR("Invalid power type. Valid options: sustain, burst, peak\n");
 			return ZE_RESULT_ERROR_INVALID_ARGUMENT;
 		}
-	} else {
+	}
+
+	// Query available power domains and levels
+	std::map<zes_power_domain_t, std::map<zes_power_level_t, int32_t>> domainLimits;
+	pwr->getDomainLimits(domainLimits);
+
+	if (domainLimits.empty()) {
+		ERR("Error: No power domains available on device.\n");
+		return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+	}
+
+	if (powerType.empty()) {
 		// Auto-select available level: prefer sustained, then burst, then peak
 		const std::array<zes_power_level_t, 3> preferredLevels = {
 			ZES_POWER_LEVEL_SUSTAINED,
@@ -1621,7 +1619,7 @@ ze_result_t cmdConfig::setPowerLimit(devInfo *d)
 	}
 
 	// Call setLimitsExt with tile ID -1 (device-level)
-	result = pwr->setLimitsExt(-1, targetLevel, limitMw);
+	ze_result_t result = pwr->setLimitsExt(-1, targetLevel, limitMw);
 
 	if (result == ZE_RESULT_SUCCESS) {
 		// Verify the value was actually set by reading it back immediately
@@ -2373,10 +2371,94 @@ ze_result_t cmdConfig::setFanCurveRpm(devInfo *d)
 }
 
 /**
+ * @brief Checks whether --coldreset may go ahead on a GPU, and says why not when it may not.
+ *
+ * The GPU's PCIe slot must be one that xpu-smi can power-cycle. No override changes that, so it
+ * is checked first, and the overrides of the checks after it are not suggested. Then the reset
+ * aborts if processes are using the GPU (override with --ignore-gpu-user-processes) or if other
+ * PCI devices share the slot (override with --force-reset-gpus). Both overrides are read from
+ * the command's options.
+ *
+ * @param[in] d       The GPU: its index, as shown to the user, and its device, for the PCI BDF.
+ * @param[in] lookups Where the state of the system comes from; tests pass fakes.
+ * @retval ZE_RESULT_SUCCESS                    The cold reset may go ahead.
+ * @retval ZE_RESULT_ERROR_UNSUPPORTED_FEATURE  The GPU's slot cannot be power-cycled.
+ * @retval ZE_RESULT_ERROR_UNKNOWN              The slot's capabilities could not be read.
+ * @retval ZE_RESULT_ERROR_HANDLE_OBJECT_IN_USE Processes have the GPU open.
+ * @retval ZE_RESULT_ERROR_NOT_AVAILABLE        Other PCI devices share the GPU's slot.
+ */
+ze_result_t cmdConfig::checkColdResetPreconditions(devInfo *d, const ColdResetLookups &lookups)
+{
+	const uint32_t gpu = d->index;
+	const std::string bdf = d->dev->getBDFStr();
+
+	const SlotPowerInfo slot = lookups.slotPower(bdf);
+	if (slot.support == SlotPowerSupport::NoPowerController) {
+		ERR("Cold reset is not supported on GPU {} ({}): PCIe root port {} cannot power-cycle its slot "
+			"(SltCap PwrCtrl{} HotPlug{}).\n",
+			gpu, bdf, slot.rootPortBdf, slot.powerController ? '+' : '-', slot.hotPlugCapable ? '+' : '-');
+		return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+	}
+	if (slot.support == SlotPowerSupport::NoSlotControl) {
+		if (slot.powerControl.empty()) {
+			ERR("Cold reset is not supported on GPU {} ({}): xpu-smi has no power control for its PCIe slot on this "
+				"system.\n",
+				gpu, bdf);
+		} else {
+			ERR("Cold reset is not supported on GPU {} ({}): the slot of PCIe root port {} has no power control at "
+				"{}.\n",
+				gpu, bdf, slot.rootPortBdf, slot.powerControl);
+		}
+		return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+	}
+	if (slot.support == SlotPowerSupport::Unknown) {
+		if (slot.rootPortBdf.empty()) {
+			ERR("Cold reset aborted: could not find the PCIe root port above GPU {} ({}).\n", gpu, bdf);
+		} else {
+			ERR("Cold reset aborted: could not read the slot capabilities of PCIe root port {} above GPU {} ({}); "
+				"reading them needs root privileges (CAP_SYS_ADMIN).\n",
+				slot.rootPortBdf, gpu, bdf);
+		}
+		return ZE_RESULT_ERROR_UNKNOWN;
+	}
+
+	if (!configCmds[configCmdType::IGNORE_GPU_USER_PROCESSES].enabled) {
+		std::vector<uint32_t> pids = lookups.gpuProcesses(bdf);
+		if (!pids.empty()) {
+			ERR("Cold reset aborted: {} process(es) are currently using GPU {} ({}):\n", pids.size(), gpu, bdf);
+			for (uint32_t pid : pids) {
+				std::string procName = GETPROCESSNAME(pid);
+				ERR("  PID {} ({})\n", pid, procName.empty() ? "<unknown>" : procName.c_str());
+			}
+			ERR("Terminate these processes and re-run, or pass --ignore-gpu-user-processes to\n"
+				"proceed.\n");
+			return ZE_RESULT_ERROR_HANDLE_OBJECT_IN_USE;
+		}
+	}
+
+	if (!configCmds[configCmdType::FORCE_RESET_GPUS].enabled) {
+		std::vector<std::string> peers = lookups.slotPeers(bdf);
+		if (!peers.empty()) {
+			ERR("Cold reset aborted: {} other PCI device(s) share the PCIe slot with GPU {} ({})\n"
+				"and would be reset by this operation:\n",
+				peers.size(), gpu, bdf);
+			for (const auto &peerBdf : peers) {
+				ERR("  {}\n", peerBdf);
+			}
+			ERR("Pass --force-reset-gpus to proceed and reset all listed devices.\n");
+			return ZE_RESULT_ERROR_NOT_AVAILABLE;
+		}
+	}
+
+	return ZE_RESULT_SUCCESS;
+}
+
+/**
  * @brief Cold resets the device via PCIe slot power cycle.
  *
- * Aborts if processes are using the GPU (override with --ignore-gpu-user-processes)
- * or if other PCI devices share the slot (override with --force-reset-gpus).
+ * Aborts if the GPU's slot cannot be power-cycled, if processes are using the GPU
+ * (override with --ignore-gpu-user-processes) or if other PCI devices share the slot
+ * (override with --force-reset-gpus); see checkColdResetPreconditions().
  *
  * On success the process exits via std::_Exit(0) because the GPU has
  * disappeared and re-enumerated; outstanding Level Zero handles are no
@@ -2391,41 +2473,16 @@ ze_result_t cmdConfig::coldResetDevice(devInfo *d)
 {
 	TRACING();
 
-	if (!PRIVILEGECHECK()) {
-		ERR("Cold reset requires elevated privileges (root or 'xpum' group on Linux).\n");
-		return ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS;
+	static constexpr ColdResetLookups systemState{
+		.slotPower = getSlotPowerSupport,
+		.gpuProcesses = getGpuProcessesByBdf,
+		.slotPeers = getDevicesSharingSlotWith,
+	};
+	if (const ze_result_t allowed = checkColdResetPreconditions(d, systemState); allowed != ZE_RESULT_SUCCESS) {
+		return allowed;
 	}
 
 	const std::string bdfStr = d->dev->getBDFStr();
-
-	if (!configCmds[configCmdType::IGNORE_GPU_USER_PROCESSES].enabled) {
-		std::vector<uint32_t> pids = getGpuProcessesByBdf(bdfStr);
-		if (!pids.empty()) {
-			ERR("Cold reset aborted: {} process(es) are currently using GPU {} ({}):\n", pids.size(), d->index, bdfStr);
-			for (uint32_t pid : pids) {
-				std::string procName = GETPROCESSNAME(pid);
-				ERR("  PID {} ({})\n", pid, procName.empty() ? "<unknown>" : procName.c_str());
-			}
-			ERR("Terminate these processes and re-run, or pass --ignore-gpu-user-processes to\n"
-				"proceed.\n");
-			return ZE_RESULT_ERROR_HANDLE_OBJECT_IN_USE;
-		}
-	}
-
-	if (!configCmds[configCmdType::FORCE_RESET_GPUS].enabled) {
-		std::vector<std::string> peers = getDevicesSharingSlotWith(bdfStr);
-		if (!peers.empty()) {
-			ERR("Cold reset aborted: {} other PCI device(s) share the PCIe slot with GPU {} ({})\n"
-				"and would be reset by this operation:\n",
-				peers.size(), d->index, bdfStr);
-			for (const auto &peerBdf : peers) {
-				ERR("  {}\n", peerBdf);
-			}
-			ERR("Pass --force-reset-gpus to proceed and reset all listed devices.\n");
-			return ZE_RESULT_ERROR_NOT_AVAILABLE;
-		}
-	}
-
 	PRINT("Performing cold reset on GPU {} ({}). Please wait ...\n", d->index, bdfStr);
 
 	// Exiting between slot power off and re-enumeration leaves the GPU off the bus.
@@ -2443,25 +2500,144 @@ ze_result_t cmdConfig::coldResetDevice(devInfo *d)
 	return ZE_RESULT_SUCCESS;
 }
 
+namespace {
+
+using ConfigCmdMap = std::unordered_map<configCmdType, configCmdStruct>;
+
 /**
- * @brief Keeps the compute runtime off a device that --reset is about to reset.
+ * @brief Clears @p cmds and declares config's options on @p sub, bound into it.
  *
- * zeInit opens render fds and GuC exec queues on the device. Those queues go
- * stale across the reset, and tearing them down at process exit makes xe emit
- * a "Missing outer runtime PM protection" WARN. Sysman alone is enough to
- * perform the reset. --coldreset does not create compute queues on the target
- * either, but is addressed by BDF and follows a different code path, so it
- * keeps the full driver.
+ * run() and needs() share this declaration, so they cannot disagree about a flag.
+ *
+ * @param[in,out] sub          App to declare the options on.
+ * @param[out]    cmds         Receives each option's value as @p sub parses.
+ * @param[out]    isQueryMode  Cleared when a setting option is parsed.
+ */
+void declareOptions(CLI::App &sub, ConfigCmdMap &cmds, bool &isQueryMode)
+{
+	for (auto &[k, v] : cmds) {
+		v.enabled = false;
+		v.val.clear();
+	}
+
+	sub.set_help_flag("-h,--help", "Print this help message and exit");
+	sub.add_flag("-j,--json", cmds[configCmdType::CONFIGJSON].enabled, "Print result in JSON format");
+	sub.add_option("-d,--device,--id", cmds[configCmdType::CONFIGDEVICE].val,
+				   "Device index or BDF address, comma-separated for multiple (e.g. 0,1)")
+		->each([&cmds](const std::string &) { cmds[configCmdType::CONFIGDEVICE].enabled = true; });
+	sub.add_option("-t,--tile", cmds[configCmdType::TILE].val, "Tile ID")->each([&cmds](const std::string &) {
+		cmds[configCmdType::TILE].enabled = true;
+	});
+	sub.add_option("--set-health-status", cmds[configCmdType::SET_HEALTH_STATUS].val,
+				   "Set device health status (" + settableHealthStatusList("|") + "), requires root privileges")
+		->each([&cmds, &isQueryMode](const std::string &) {
+			cmds[configCmdType::SET_HEALTH_STATUS].enabled = true;
+			isQueryMode = false;
+		});
+	sub.add_option("--frequencyrange", cmds[configCmdType::FREQUENCYRANGE].val,
+				   "Set frequency range (MHz), e.g. minFreq:maxFreq")
+		->each([&cmds, &isQueryMode](const std::string &) {
+			cmds[configCmdType::FREQUENCYRANGE].enabled = true;
+			isQueryMode = false;
+		});
+	sub.add_option("--frequencylock", cmds[configCmdType::FREQUENCYLOCK].val,
+				   "Lock GT frequency to a single value (MHz); sets min == max")
+		->each([&cmds, &isQueryMode](const std::string &) {
+			cmds[configCmdType::FREQUENCYLOCK].enabled = true;
+			isQueryMode = false;
+		});
+	sub.add_flag("--resetfrequencyrange", cmds[configCmdType::RESETFREQUENCYRANGE].enabled,
+				 "Reset frequency range to the hardware default");
+	sub.add_option("--powerlimit", cmds[configCmdType::POWERLIMIT].val, "Set power limit (W)")
+		->each([&cmds, &isQueryMode](const std::string &) {
+			cmds[configCmdType::POWERLIMIT].enabled = true;
+			isQueryMode = false;
+		});
+	sub.add_option("--standby", cmds[configCmdType::STANDBYMODE].val, "Set standby mode")
+		->each([&cmds, &isQueryMode](const std::string &) {
+			cmds[configCmdType::STANDBYMODE].enabled = true;
+			isQueryMode = false;
+		});
+	sub.add_option("--scheduler", cmds[configCmdType::SCHEDULERMODE].val, "Set scheduler mode")
+		->each([&cmds, &isQueryMode](const std::string &) {
+			cmds[configCmdType::SCHEDULERMODE].enabled = true;
+			isQueryMode = false;
+		});
+	sub.add_option("--memoryecc", cmds[configCmdType::MEMORYECC].val, "Enable (1) or disable (0) ECC")
+		->each([&cmds, &isQueryMode](const std::string &) {
+			cmds[configCmdType::MEMORYECC].enabled = true;
+			isQueryMode = false;
+		});
+	sub.add_option("--pciedowngrade", cmds[configCmdType::PCIEDOWNGRADE].val, "Set PCIe generation downgrade")
+		->each([&cmds, &isQueryMode](const std::string &) {
+			cmds[configCmdType::PCIEDOWNGRADE].enabled = true;
+			isQueryMode = false;
+		});
+	sub.add_flag("--reset", cmds[configCmdType::RESET].enabled, "Reset the GPU");
+	sub.add_option("--powertype", cmds[configCmdType::POWERTYPE].val, "Power type")->each([&cmds](const std::string &) {
+		cmds[configCmdType::POWERTYPE].enabled = true;
+	});
+	sub.add_flag("--clear-ras-errors", cmds[configCmdType::CLEARRAS].enabled, "Clear RAS error counters");
+	sub.add_option("--fanspeed", cmds[configCmdType::FANSPEED].val,
+				   "Set fan speed (%). Use --fanid to target a specific fan; omit for all fans")
+		->each([&cmds, &isQueryMode](const std::string &) {
+			cmds[configCmdType::FANSPEED].enabled = true;
+			isQueryMode = false;
+		});
+	sub.add_option("--fancurve", cmds[configCmdType::FANCURVE].val,
+				   "Set fan curve as temp:speed pairs, e.g. 50:20,80:60,100:100")
+		->each([&cmds, &isQueryMode](const std::string &) {
+			cmds[configCmdType::FANCURVE].enabled = true;
+			isQueryMode = false;
+		});
+	sub.add_option("--fancurve-rpm", cmds[configCmdType::FANCURVERPM].val,
+				   "Set fan curve in RPM as temp:rpm pairs, e.g. 50:800,80:1200")
+		->each([&cmds, &isQueryMode](const std::string &) {
+			cmds[configCmdType::FANCURVERPM].enabled = true;
+			isQueryMode = false;
+		});
+	sub.add_option("--fanid", cmds[configCmdType::FANID].val, "Target fan ID (-1 = all fans, 0..N-1 = specific fan)")
+		->each([&cmds](const std::string &) { cmds[configCmdType::FANID].enabled = true; });
+	sub.add_flag("--coldreset", cmds[configCmdType::COLDRESET].enabled,
+				 "Cold-reset the device (requires PCI BDF address for --device, not a device index)");
+	sub.add_flag("--ignore-gpu-user-processes", cmds[configCmdType::IGNORE_GPU_USER_PROCESSES].enabled,
+				 "Skip check for running GPU user processes before reset");
+	sub.add_flag("--force-reset-gpus", cmds[configCmdType::FORCE_RESET_GPUS].enabled,
+				 "Force GPU reset even if user processes are present");
+}
+
+} // namespace
+
+/**
+ * @brief Power-cycling the slot for --coldreset needs Admin.
+ *
+ * --reset stays on sysman: zeInit would open render fds and GuC exec queues on
+ * the device, which go stale across the reset, and tearing them down at exit
+ * makes xe emit a "Missing outer runtime PM protection" WARN.
  *
  * @param[in] cmdArgs  argv tokens after the subcommand name.
  *
- * @retval DriverMode::SysmanOnly  @p cmdArgs contains --reset.
- * @retval DriverMode::Full        Otherwise.
+ * @retval {.driver = DriverMode::None}  @p cmdArgs does not parse; run() reports why.
+ * @retval {.driver = DriverMode::SysmanOnly}  --reset.
+ * @retval planFromOptions()             Otherwise: --coldreset requires Admin (see configCmds). The
+ *                                       configuration report's core ECC flag needs no engine.
  */
-DriverMode cmdConfig::driverMode(std::span<char *const> cmdArgs) const
+CommandPlan cmdConfig::needs(std::span<char *const> cmdArgs) const
 {
-	const bool reset = std::ranges::any_of(cmdArgs, [](std::string_view token) { return token == "--reset"; });
-	return reset ? DriverMode::SysmanOnly : DriverMode::Full;
+	ConfigCmdMap parsed = configCmds;
+	bool isQueryMode = true;
+	CLI::App sub;
+	declareOptions(sub, parsed, isQueryMode);
+	if (!parsesCleanly(sub, cmdArgs)) {
+		return {.driver = DriverMode::None};
+	}
+	CommandPlan plan = planFromOptions(parsed);
+	plan.driver = std::max(plan.driver, DriverMode::NoEngines);
+	// zeInit's render fds and exec queues would go stale across the reset; see above.
+	if (parsed[configCmdType::RESET].enabled) {
+		plan.driver = DriverMode::SysmanOnly;
+	}
+	return plan;
 }
 
 /**
@@ -2469,7 +2645,7 @@ DriverMode cmdConfig::driverMode(std::span<char *const> cmdArgs) const
  *
  * A wedged GPU is not reported by Level Zero, alone or next to working ones;
  * --reset and --coldreset then resolve its BDF with findDeviceForRecovery().
- * Like driverMode(), this matches the plain flags only: a spelling CLI11 also
+ * Unlike needs(), this matches the plain flags only: a spelling CLI11 also
  * accepts, such as --reset=true, keeps a driver failure fatal (fails closed).
  *
  * @param[in] cmdArgs  argv tokens after the subcommand name.
@@ -2495,97 +2671,8 @@ int cmdConfig::run(arg_struct *args)
 	ze_result_t result;
 	bool isQueryMode = true;
 
-	// Reset state
-	for (auto &[k, v] : configCmds) {
-		v.enabled = false;
-		v.val.clear();
-	}
-
 	CLI::App sub{"Configure GPU settings", "config"};
-	sub.set_help_flag("-h,--help", "Print this help message and exit");
-	sub.add_flag("-j,--json", configCmds[configCmdType::CONFIGJSON].enabled, "Print result in JSON format");
-	sub.add_option("-d,--device,--id", configCmds[configCmdType::CONFIGDEVICE].val,
-				   "Device index or BDF address, comma-separated for multiple (e.g. 0,1)")
-		->each([&](const std::string &) { configCmds[configCmdType::CONFIGDEVICE].enabled = true; });
-	sub.add_option("-t,--tile", configCmds[configCmdType::TILE].val, "Tile ID")->each([&](const std::string &) {
-		configCmds[configCmdType::TILE].enabled = true;
-	});
-	sub.add_option("--set-health-status", configCmds[configCmdType::SET_HEALTH_STATUS].val,
-				   "Set device health status (" + settableHealthStatusList("|") + "), requires root privileges")
-		->each([&](const std::string &) {
-			configCmds[configCmdType::SET_HEALTH_STATUS].enabled = true;
-			isQueryMode = false;
-		});
-	sub.add_option("--frequencyrange", configCmds[configCmdType::FREQUENCYRANGE].val,
-				   "Set frequency range (MHz), e.g. minFreq:maxFreq")
-		->each([&](const std::string &) {
-			configCmds[configCmdType::FREQUENCYRANGE].enabled = true;
-			isQueryMode = false;
-		});
-	sub.add_option("--frequencylock", configCmds[configCmdType::FREQUENCYLOCK].val,
-				   "Lock GT frequency to a single value (MHz); sets min == max")
-		->each([&](const std::string &) {
-			configCmds[configCmdType::FREQUENCYLOCK].enabled = true;
-			isQueryMode = false;
-		});
-	sub.add_flag("--resetfrequencyrange", configCmds[configCmdType::RESETFREQUENCYRANGE].enabled,
-				 "Reset frequency range to the hardware default");
-	sub.add_option("--powerlimit", configCmds[configCmdType::POWERLIMIT].val, "Set power limit (W)")
-		->each([&](const std::string &) {
-			configCmds[configCmdType::POWERLIMIT].enabled = true;
-			isQueryMode = false;
-		});
-	sub.add_option("--standby", configCmds[configCmdType::STANDBYMODE].val, "Set standby mode")
-		->each([&](const std::string &) {
-			configCmds[configCmdType::STANDBYMODE].enabled = true;
-			isQueryMode = false;
-		});
-	sub.add_option("--scheduler", configCmds[configCmdType::SCHEDULERMODE].val, "Set scheduler mode")
-		->each([&](const std::string &) {
-			configCmds[configCmdType::SCHEDULERMODE].enabled = true;
-			isQueryMode = false;
-		});
-	sub.add_option("--memoryecc", configCmds[configCmdType::MEMORYECC].val, "Enable (1) or disable (0) ECC")
-		->each([&](const std::string &) {
-			configCmds[configCmdType::MEMORYECC].enabled = true;
-			isQueryMode = false;
-		});
-	sub.add_option("--pciedowngrade", configCmds[configCmdType::PCIEDOWNGRADE].val, "Set PCIe generation downgrade")
-		->each([&](const std::string &) {
-			configCmds[configCmdType::PCIEDOWNGRADE].enabled = true;
-			isQueryMode = false;
-		});
-	sub.add_flag("--reset", configCmds[configCmdType::RESET].enabled, "Reset the GPU");
-	sub.add_option("--powertype", configCmds[configCmdType::POWERTYPE].val, "Power type")
-		->each([&](const std::string &) { configCmds[configCmdType::POWERTYPE].enabled = true; });
-	sub.add_flag("--clear-ras-errors", configCmds[configCmdType::CLEARRAS].enabled, "Clear RAS error counters");
-	sub.add_option("--fanspeed", configCmds[configCmdType::FANSPEED].val,
-				   "Set fan speed (%). Use --fanid to target a specific fan; omit for all fans")
-		->each([&](const std::string &) {
-			configCmds[configCmdType::FANSPEED].enabled = true;
-			isQueryMode = false;
-		});
-	sub.add_option("--fancurve", configCmds[configCmdType::FANCURVE].val,
-				   "Set fan curve as temp:speed pairs, e.g. 50:20,80:60,100:100")
-		->each([&](const std::string &) {
-			configCmds[configCmdType::FANCURVE].enabled = true;
-			isQueryMode = false;
-		});
-	sub.add_option("--fancurve-rpm", configCmds[configCmdType::FANCURVERPM].val,
-				   "Set fan curve in RPM as temp:rpm pairs, e.g. 50:800,80:1200")
-		->each([&](const std::string &) {
-			configCmds[configCmdType::FANCURVERPM].enabled = true;
-			isQueryMode = false;
-		});
-	sub.add_option("--fanid", configCmds[configCmdType::FANID].val,
-				   "Target fan ID (-1 = all fans, 0..N-1 = specific fan)")
-		->each([&](const std::string &) { configCmds[configCmdType::FANID].enabled = true; });
-	sub.add_flag("--coldreset", configCmds[configCmdType::COLDRESET].enabled,
-				 "Cold-reset the device (requires PCI BDF address for --device, not a device index)");
-	sub.add_flag("--ignore-gpu-user-processes", configCmds[configCmdType::IGNORE_GPU_USER_PROCESSES].enabled,
-				 "Skip check for running GPU user processes before reset");
-	sub.add_flag("--force-reset-gpus", configCmds[configCmdType::FORCE_RESET_GPUS].enabled,
-				 "Force GPU reset even if user processes are present");
+	declareOptions(sub, configCmds, isQueryMode);
 
 	try {
 		sub.parse(args->argc - 1, args->argv + 1);

@@ -524,6 +524,7 @@ uint8_t pldm::fwUpdInitialize(const char *pkgFilePath)
 	mUpdComp = {};
 	mLastFwuCompletionCode = PLDM_SUCCESS;
 	mFwuLastAnswered = {};
+	mSvnDelayComps.clear();
 
 	// Track whether an update session has been established on the device
 	// (RequestUpdate succeeded). When true, we must send CancelUpdate on any
@@ -629,6 +630,9 @@ uint8_t pldm::fwUpdInitialize(const char *pkgFilePath)
 		DBG("<<< {} Success...\n", inv.name.c_str());
 	}
 
+	// Decide, from the inventory, which components UpdateComponent asks to delay the SVN update for
+	fwUpdPlanSvnDelay(comps);
+
 	if (AmcUpdateInterruptGuard::cancelRequested()) {
 		return cleanupAndReturn(PLDM_ERROR);
 	}
@@ -705,7 +709,291 @@ uint8_t pldm::fwUpdInitialize(const char *pkgFilePath)
 	// ActivateFirmware succeeded (or the device already self-activated) - the
 	// update session is finished so no CancelUpdate is required.
 	updateStarted = false;
+
 	return cleanupAndReturn(PLDM_SUCCESS);
+}
+
+/**
+ * @brief Read the capabilities and components of a GetFirmwareParameters response (DSP0267 11.2)
+ *
+ * Walks the response header (Table 18) and every ComponentParameterTable entry (Table 19), keeping each
+ * entry's classification, identifier, classification index and CapabilitiesDuringUpdate. Version strings
+ * are only skipped over, so an empty one, one of any string type, or a table without a firmware-class
+ * component does not hide the SVN capabilities. parseFwParamResponse() reads the version separately.
+ *
+ * @param payload PLDM payload of the response, from the completion code on
+ *
+ * @return amcFwParamTable The table; complete is set only when all ComponentCount entries were read whole
+ */
+amcFwParamTable amcParseFwParamTable(std::span<const uint8_t> payload)
+{
+	amcFwParamTable table;
+	// CompletionCode, CapabilitiesDuringUpdate (4), ComponentCount (2), image set version string type and
+	// length, active (bytes 7-8) then pending (bytes 9-10)
+	constexpr size_t kHeaderLen = 11;
+	// Fixed part of a ComponentParameterTable entry, before its two version strings
+	constexpr size_t kEntryFixedLen = 39;
+	const auto u16 = [&](size_t at) { return static_cast<uint16_t>(payload[at] | (payload[at + 1] << 8)); };
+	const auto u32 = [&](size_t at) {
+		return static_cast<uint32_t>(payload[at]) | (static_cast<uint32_t>(payload[at + 1]) << 8) |
+			   (static_cast<uint32_t>(payload[at + 2]) << 16) | (static_cast<uint32_t>(payload[at + 3]) << 24);
+	};
+
+	if (payload.size() < kHeaderLen || payload[0] != PLDM_SUCCESS) {
+		return table;
+	}
+	table.headerValid = true;
+	table.fdCapabilities = u32(1);
+	table.componentCount = u16(5);
+
+	size_t offset = kHeaderLen + payload[8] + payload[10];
+	if (offset > payload.size()) {
+		return table; // cut off in the image set version strings
+	}
+	for (uint16_t i = 0; i < table.componentCount; i++) {
+		if (offset + kEntryFixedLen > payload.size()) {
+			return table;
+		}
+		const size_t entrySize = kEntryFixedLen + payload[offset + 10] + payload[offset + 24];
+		if (offset + entrySize > payload.size()) {
+			return table;
+		}
+		table.comps.push_back({u16(offset), u16(offset + 2), payload[offset + 4], u32(offset + 35)});
+		offset += entrySize;
+	}
+	table.complete = true;
+	return table;
+}
+
+/**
+ * @brief Find a component of a GetFirmwareParameters table
+ *
+ * Prefers the entry whose ComponentClassification and ComponentIdentifier both match, and falls back
+ * to the first entry with a matching ComponentIdentifier, since the identifier alone distinguishes the
+ * component images of an FD (DSP0267 Table 19).
+ *
+ * @param table Table read by amcParseFwParamTable()
+ * @param classification ComponentClassification to look for
+ * @param identifier ComponentIdentifier to look for
+ *
+ * @return const amcFwParamComp* The entry, or nullptr when the FD did not report the component
+ */
+const amcFwParamComp *amcFindFwParamComp(const amcFwParamTable &table, uint16_t classification, uint16_t identifier)
+{
+	const amcFwParamComp *byId = nullptr;
+	for (const auto &c : table.comps) {
+		if (c.identifier != identifier) {
+			continue;
+		}
+		if (c.classification == classification) {
+			return &c;
+		}
+		if (byId == nullptr) {
+			byId = &c;
+		}
+	}
+	return byId;
+}
+
+/**
+ * @brief Components of a GetFirmwareParameters table whose security revision is pending
+ *
+ * A component is pending when it supports SVN update requests (bit 3 of its CapabilitiesDuringUpdate,
+ * DSP0267 Table 19) and reports its SVN as not at the latest level (bit 4, valid only with bit 3).
+ *
+ * @param table Table read by amcParseFwParamTable()
+ *
+ * @return std::vector<amcFwParamComp> Copies of the pending entries, in table order
+ */
+std::vector<amcFwParamComp> amcPendingSvnComps(const amcFwParamTable &table)
+{
+	std::vector<amcFwParamComp> pending;
+	constexpr uint32_t kPending = FWU_COMP_CAP_SVN_UPDATE_REQUEST | FWU_COMP_CAP_SVN_NOT_LATEST;
+	for (const auto &c : table.comps) {
+		if ((c.capabilities & kPending) == kPending) {
+			pending.push_back(c);
+		}
+	}
+	return pending;
+}
+
+/**
+ * @brief SVN state of an FD from its GetFirmwareParameters table
+ *
+ * Meaningful only for a complete table: a component missing from a partial one may be the pending one.
+ *
+ * @param table Table read by amcParseFwParamTable()
+ *
+ * @return amcSvnState Unsupported when the FD (bit 9 of its CapabilitiesDuringUpdate, Table 18) or every
+ *         component (bit 3, Table 19) lacks SVN update request support, Pending when a component's SVN is
+ *         not at the latest level, Latest otherwise
+ */
+amcSvnState amcSvnStateOf(const amcFwParamTable &table)
+{
+	if (!(table.fdCapabilities & FWU_FD_CAP_SVN_UPDATE_REQUEST)) {
+		return amcSvnState::Unsupported;
+	}
+	const bool anySupported = std::ranges::any_of(
+		table.comps, [](const amcFwParamComp &c) { return (c.capabilities & FWU_COMP_CAP_SVN_UPDATE_REQUEST) != 0; });
+	if (!anySupported) {
+		return amcSvnState::Unsupported;
+	}
+	return amcPendingSvnComps(table).empty() ? amcSvnState::Latest : amcSvnState::Pending;
+}
+
+/**
+ * @brief Choose the components whose security revision number (SVN) update is delayed
+ *
+ * An update leaves the SVN alone, so older firmware can still be installed: UpdateComponent requests the
+ * Security Revision Number Delayed Update (DSP0267 Table 31). The SVN is committed later, explicitly, with
+ * UpdateSecurityRevision (section 12.19).
+ *
+ * The delay is requested for a component whose new image supports it (bit 3 of its ComponentOptions in the
+ * package, Table 6) and that the FD running the update supports it for: bit 9 of the FD
+ * CapabilitiesDuringUpdate (Table 18) and bit 3 of the component's own CapabilitiesDuringUpdate (Table 19).
+ * An FD that reports bit 9 clear is updated exactly as before.
+ *
+ * Raising an SVN cannot be undone, so an unknown answer is taken as yes: when the FD's response cannot be
+ * read, or its component table is incomplete, the delay is requested for every component whose image
+ * supports it. An FD that cannot honour it leaves it out of UpdateOptionFlagsEnabled, which
+ * fwUpdUpdateComponentResp() reports. A complete table is the FD's answer, not an unknown one: a component
+ * it does not list gets no delay, like one it lists without bit 3, as the FD reports no SVN update request
+ * support for it.
+ *
+ * @param table  The FD's GetFirmwareParameters table from the inventory of this update
+ * @param images The package components this update covers
+ *
+ * @return amcSvnDelayPlan The components to delay, and whether the table was unreadable
+ */
+amcSvnDelayPlan amcPlanSvnDelay(const amcFwParamTable &table, const std::vector<amcSvnImage> &images)
+{
+	amcSvnDelayPlan plan;
+	if (table.headerValid && !(table.fdCapabilities & FWU_FD_CAP_SVN_UPDATE_REQUEST)) {
+		return plan;
+	}
+	plan.tableUnreadable = !table.complete;
+	for (const amcSvnImage &img : images) {
+		if (!img.supportsSvnUpdate) {
+			continue;
+		}
+		if (table.complete) {
+			// Not listed, or listed without bit 3: the FD reports no SVN update request support for it
+			const amcFwParamComp *fd = amcFindFwParamComp(table, img.classification, img.identifier);
+			if (fd == nullptr || !(fd->capabilities & FWU_COMP_CAP_SVN_UPDATE_REQUEST)) {
+				continue;
+			}
+		}
+		plan.delayed.push_back(img.identifier);
+	}
+	return plan;
+}
+
+/**
+ * @brief UpdateOptionFlags of an UpdateComponent request (DSP0267 Table 31)
+ *
+ * @param forceUpdate Bit 0, Force Update of the component
+ * @param delaySvn    Bit 2, Security Revision Number Delayed Update
+ *
+ * @return uint32_t The flags
+ */
+uint32_t amcUpdateOptionFlags(bool forceUpdate, bool delaySvn)
+{
+	return (forceUpdate ? FWU_FORCEUPDATE : 0u) | (delaySvn ? FWU_SVN_DELAYED_UPDATE : 0u);
+}
+
+/**
+ * @brief Choose the components of this update whose SVN update is delayed (amcPlanSvnDelay())
+ *
+ * Uses the GetFirmwareParameters response of the inventory, from the firmware running during the update.
+ * An update from firmware without SVN control therefore cannot delay the SVN of the new firmware, even
+ * when the new firmware supports it.
+ *
+ * @param comps Package indexes of the components this update covers
+ */
+void pldm::fwUpdPlanSvnDelay(const std::vector<uint8_t> &comps)
+{
+	TRACING();
+	std::vector<amcSvnImage> images;
+	for (uint8_t n : comps) {
+		const auto &img = pkg->compImagesInfo.compImages[n];
+		images.push_back({img.compClassification, img.id, img.compOptions.bits.bit3 != 0});
+		DBG("FWU: component 0x{:04x}: package ComponentOptions 0x{:04x}\n", img.id, img.compOptions.value);
+	}
+	const amcFwParamTable table = amcParseFwParamTable(mFwParamRawData);
+	DBG("FWU: FD CapabilitiesDuringUpdate 0x{:08x}, {} of {} component(s) read{}\n", table.fdCapabilities,
+		table.comps.size(), table.componentCount, table.complete ? "" : " (table incomplete)");
+	for (const amcFwParamComp &c : table.comps) {
+		DBG("FWU: AMC component 0x{:04x}: CapabilitiesDuringUpdate 0x{:08x}\n", c.identifier, c.capabilities);
+	}
+
+	const amcSvnDelayPlan plan = amcPlanSvnDelay(table, images);
+	mSvnDelayComps = plan.delayed;
+	if (plan.tableUnreadable && !plan.delayed.empty()) {
+		INFO("The firmware parameters of the AMC of GPU {} could not be read in full; the SVN update is delayed "
+			 "for every component whose image supports it\n",
+			 mGpuBdf);
+	}
+	for (const uint16_t id : plan.delayed) {
+		DBG("FWU: component 0x{:04x}: SVN update delayed\n", id);
+	}
+}
+
+/**
+ * @brief Send GetFirmwareParameters and read its component table for an SVN decision
+ *
+ * Unlike getFirmwareParameters(), the version strings are not decoded, so a version the version
+ * display refuses does not stop an SVN decision.
+ *
+ * @return uint8_t PLDM_SUCCESS when the whole table was read, PLDM_ERROR otherwise
+ */
+uint8_t pldm::readFwParamTable()
+{
+	TRACING();
+	mFwParamRawData.clear();
+	mFwParamTable = {};
+	// fwUpdCmd() hands the response to fwUpdateResp(), which fills mFwParamTable from it
+	if (fwUpdCmd(GET_FIRMWARE_PARAMETERS) != PLDM_SUCCESS) {
+		ERR("FWU: GET_FIRMWARE_PARAMETERS command failed on GPU {}\n", mGpuBdf);
+		return PLDM_ERROR;
+	}
+	if (!mFwParamTable.complete) {
+		ERR("The AMC of GPU {} returned an incomplete component table ({} of {} component(s), {} bytes)\n", mGpuBdf,
+			mFwParamTable.comps.size(), mFwParamTable.componentCount, mFwParamRawData.size());
+		return PLDM_ERROR;
+	}
+	return PLDM_SUCCESS;
+}
+
+/**
+ * @brief Read the security revision number (SVN) state of the AMC
+ *
+ * Uses the GetFirmwareParameters response the AMC firmware version was read from, which discovery reads just
+ * before, and sends GetFirmwareParameters only when there is none, as for --dump 54 alone. The AMC is not
+ * changed.
+ *
+ * @param[out] state The SVN state, see amcSvnStateOf()
+ *
+ * @return uint8_t PLDM_SUCCESS, or PLDM_ERROR when the component table cannot be read in full
+ */
+uint8_t pldm::getSvnState(amcSvnState &state)
+{
+	TRACING();
+	// The response the version was read from carries the component table too, so it is not requested again
+	if (!mFwParamTable.headerValid) {
+		if (readFwParamTable() != PLDM_SUCCESS) {
+			return PLDM_ERROR;
+		}
+	} else if (!mFwParamTable.complete) {
+		ERR("The AMC of GPU {} returned an incomplete component table ({} of {} component(s), {} bytes)\n", mGpuBdf,
+			mFwParamTable.comps.size(), mFwParamTable.componentCount, mFwParamRawData.size());
+		return PLDM_ERROR;
+	} else {
+		DBG("FWU: SVN state of GPU {} from the GetFirmwareParameters response read for the version\n", mGpuBdf);
+	}
+	state = amcSvnStateOf(mFwParamTable);
+	DBG("FWU: SVN state of the AMC of GPU {}: {}\n", mGpuBdf,
+		state == amcSvnState::Pending ? "pending" : (state == amcSvnState::Latest ? "latest" : "unsupported"));
+	return PLDM_SUCCESS;
 }
 
 /**
@@ -730,6 +1018,7 @@ uint8_t pldm::getFirmwareParameters()
 	TRACING();
 
 	mFwParamRawData.clear();
+	mFwParamTable = {};
 	mFwParamsInitialized = false;
 	mFwParamActiveVersion.clear();
 

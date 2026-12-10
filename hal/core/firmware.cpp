@@ -156,14 +156,20 @@ ze_result_t firmware::enumFirmwares(zes_device_handle_t device)
  * This function obtains detailed properties and information about a
  * specific firmware component, including version, type, and capabilities.
  *
+ * A firmware whose name is not known here has no update path, so it is skipped; that is not an
+ * error.
+ *
  * @param firmwareHandle Handle to the specific firmware component
- * @return ze_result_t ZE_RESULT_SUCCESS on successful property retrieval, error code otherwise
+ * @return ze_result_t ZE_RESULT_SUCCESS on successful property retrieval, also for an unknown name,
+ *         error code otherwise
  */
 ze_result_t firmware::getProperties(zes_firmware_handle_t firmwareHandle)
 {
 	TRACING();
 	int index = -1;
-	zes_firmware_properties_t properties;
+	zes_firmware_properties_t properties = {};
+	properties.stype = ZES_STRUCTURE_TYPE_FIRMWARE_PROPERTIES;
+	properties.pNext = nullptr;
 	ze_result_t result = zesFirmwareGetProperties(firmwareHandle, &properties);
 	if (result != ZE_RESULT_SUCCESS) {
 		ERR("Failed to get firmware properties. 0x{:X} ({})\n", result, l0_error_to_string(result));
@@ -171,6 +177,7 @@ ze_result_t firmware::getProperties(zes_firmware_handle_t firmwareHandle)
 	}
 
 	DBG("Firmware Name: {}, Version: {}\n", properties.name, properties.version);
+	enumeratedNames.emplace_back(properties.name);
 	DBG("Can control: {}\n", properties.canControl);
 	if (STRCASECMP(properties.name, "GFX") == 0) {
 		index = GFX;
@@ -189,8 +196,10 @@ ze_result_t firmware::getProperties(zes_firmware_handle_t firmwareHandle)
 	} else if (STRCASECMP(properties.name, "VRCONFIG") == 0) {
 		index = VR_CONFIG;
 	} else {
+		// For example a firmware type a newer driver adds. The properties were read, so the enumeration
+		// has not failed: report success, without a handle to update.
 		DBG("Firmware Type: Unknown\n");
-		return ZE_RESULT_ERROR_UNKNOWN;
+		return ZE_RESULT_SUCCESS;
 	}
 
 	// Store the firmware handle and properties
@@ -305,6 +314,10 @@ ze_result_t firmware::getAmcSerialNumber(const char *bdfStr, char *serialNum, ui
 /**
  * @brief Retrieves the AMC FRU part number for the GPU identified by bdfStr.
  *
+ * A part number cached earlier in this boot for the same device instance is used first: it
+ * cannot change, and the AMC may be slow or busy with another process. One read live from the
+ * AMC is cached for the rest of the boot.
+ *
  * @param[in]  bdfStr   PCI BDF string of the GPU whose part number is requested.
  * @param[out] partNum  Buffer to receive the null-terminated part number string.
  * @param[in]  size     Size of the partNum buffer in bytes.
@@ -327,6 +340,12 @@ ze_result_t firmware::getAmcPartNumber(const char *bdfStr, char *partNum, uint32
 		return ZE_RESULT_ERROR_INVALID_ARGUMENT;
 	}
 
+	if (const auto cached = loadCachedBoardValue(BoardValue::PartNumber, bdfStr); cached && cached->size() < size) {
+		DBG("Part number of {} is from the cache: it was read from the AMC earlier in this boot\n", bdfStr);
+		STRCPY_S(partNum, size, cached->c_str());
+		return ZE_RESULT_SUCCESS;
+	}
+
 	amcupd *a = static_cast<amcupd *>(fwupdArray[FWUPD_PREFERENCE_AMC]);
 	if (a == nullptr) {
 		return ZE_RESULT_ERROR_UNINITIALIZED;
@@ -335,12 +354,18 @@ ze_result_t firmware::getAmcPartNumber(const char *bdfStr, char *partNum, uint32
 		return ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS;
 	}
 
+	// Taken before the read, so a card replaced during it does not get this part number cached
+	const auto cacheKey = currentBoardCacheKey(bdfStr);
 	std::string pn;
 	if (a->amcGetPartNumberByBdf(std::string(bdfStr), pn) == -1) {
 		return ZE_RESULT_ERROR_NOT_AVAILABLE;
 	}
 
 	STRCPY_S(partNum, size, pn.c_str());
+	DBG("Part number of {} read live from the AMC\n", bdfStr);
+	if (cacheKey && !pn.empty()) {
+		storeCachedBoardValue(BoardValue::PartNumber, bdfStr, pn, *cacheKey);
+	}
 	return ZE_RESULT_SUCCESS;
 }
 /**
@@ -408,7 +433,13 @@ ze_result_t firmware::runUpdateSequence(updateFWCmdStruct &cmd, firmwareInfo *fw
 		const bool igscUnusable = enumResult == ZE_RESULT_SUCCESS && fwInfo->fwType != fwType::FDO &&
 								  fwInfo->dev != nullptr && !igscFirmwareListed(updateFWCmds) &&
 								  fwInfo->dev->getPCI()->getFWStatus() != "unknown";
-		ERR("Level Zero Sysman exposes no {} firmware on device {}.{}\n", cmd.fwName.c_str(), fwInfo->deviceIndex,
+		// A device in survivability mode may expose only the firmware needed to recover it, so say so when
+		// that is why the requested type is missing.
+		const std::string survivability = (fwInfo->dev != nullptr && fwInfo->dev->isInSurvMode())
+											  ? " in survivability mode (" + describeEnumerated() + ")"
+											  : std::string();
+		ERR("Level Zero Sysman exposes no {} firmware on device {}{}.{}\n", cmd.fwName.c_str(), fwInfo->deviceIndex,
+			survivability.c_str(),
 			igscUnusable ? " The GPU runtime needs the shared igsc library to reach the firmware; check that it is "
 						   "installed."
 						 : "");
@@ -609,6 +640,38 @@ ze_result_t firmware::getAmcTdpWatts(const char *bdfStr, uint32_t *watts)
 }
 
 /**
+ * @brief Read the security revision number (SVN) state of the AMC of the GPU identified by bdfStr
+ *
+ * Read from the AMC on every call, never cached: an update by another process changes it.
+ *
+ * @param[in]  bdfStr PCI BDF string of the GPU
+ * @param[out] state  Unsupported, Latest or Pending
+ * @return ZE_RESULT_SUCCESS on success, ZE_RESULT_ERROR_UNINITIALIZED when no AMC is available,
+ *         ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS when the caller cannot access the AMC,
+ *         ZE_RESULT_ERROR_NOT_AVAILABLE when the AMC firmware parameters cannot be read
+ */
+ze_result_t firmware::getAmcSvnState(const char *bdfStr, amcSvnState *state)
+{
+	TRACING();
+
+	if (!bdfStr || !state) {
+		return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+	}
+	if (!fwupdArray || !fwupdArray[FWUPD_PREFERENCE_AMC]) {
+		return ZE_RESULT_ERROR_UNINITIALIZED;
+	}
+
+	amcupd *a = static_cast<amcupd *>(fwupdArray[FWUPD_PREFERENCE_AMC]);
+	if (a->init() == ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS) {
+		return ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS;
+	}
+	if (a->amcGetSvnState(std::string(bdfStr), *state) != AMC_SUCCESS) {
+		return ZE_RESULT_ERROR_NOT_AVAILABLE;
+	}
+	return ZE_RESULT_SUCCESS;
+}
+
+/**
  * @brief Updates firmware with the provided firmware information
  *
  * This function performs a firmware update operation using the information
@@ -733,6 +796,8 @@ const compositeComponentMap *firmware::selectComponent(uint16_t identifier, cons
  *
  * The number of components flashed is returned in fwInfo->componentsApplied, which is 0 when none
  * applied; that case still returns success, as it is only an error if no update pass flashed anything.
+ * It is also set when a component fails, to the components flashed before it, as those are written to
+ * the device although the update as a whole failed.
  *
  * @param fwInfo Pointer to firmware information structure containing update details
  * @return ze_result_t ZE_RESULT_SUCCESS if every applicable component was flashed, error code otherwise
@@ -740,6 +805,8 @@ const compositeComponentMap *firmware::selectComponent(uint16_t identifier, cons
 ze_result_t firmware::updateComposite(firmwareInfo *fwInfo)
 {
 	TRACING();
+
+	fwInfo->componentsApplied = 0;
 
 	if (fwupdArray == nullptr || fwupdArray[FWUPD_PREFERENCE_SYSMAN] == nullptr) {
 		ERR("Firmware update interfaces are not initialized.\n");
@@ -788,7 +855,8 @@ ze_result_t firmware::updateComposite(firmwareInfo *fwInfo)
 		}
 	}
 
-	uint32_t current = 0;
+	uint32_t current = 0; // the component being flashed, numbered for the progress label
+	uint32_t flashed = 0; // components flashed successfully
 	for (const auto &component : components) {
 		const compositeComponentMap *map = selectComponent(component.identifier, fwInfo, true);
 		if (map == nullptr) {
@@ -817,6 +885,7 @@ ze_result_t firmware::updateComposite(firmwareInfo *fwInfo)
 			if (rc != pldm_fw::Result::Success) {
 				ERR("Failed to extract component {} (0x{:04X}) from '{}': {}\n", map->name, component.identifier,
 					fwInfo->filePath.c_str(), pldm_fw::resultToString(rc));
+				fwInfo->componentsApplied = flashed;
 				return ZE_RESULT_ERROR_INVALID_NATIVE_BINARY;
 			}
 			componentInfo.buffer.resize(written);
@@ -830,15 +899,17 @@ ze_result_t firmware::updateComposite(firmwareInfo *fwInfo)
 		if (result != ZE_RESULT_SUCCESS) {
 			ERR("Failed to update {} on device {}, the remaining components of '{}' were not applied.\n",
 				componentInfo.imageLabel.c_str(), fwInfo->deviceIndex, fwInfo->filePath.c_str());
+			fwInfo->componentsApplied = flashed;
 			return result;
 		}
+		flashed++;
 	}
 
-	fwInfo->componentsApplied = current;
+	fwInfo->componentsApplied = flashed;
 
 	// Not an error here: the other update pass may still have a component to flash, so the caller
 	// decides once both passes have run.
-	if (current == 0) {
+	if (flashed == 0) {
 		DBG("Package '{}' carries no component that applies to device {} in this update pass.\n",
 			fwInfo->filePath.c_str(), fwInfo->deviceIndex);
 	}
@@ -907,11 +978,14 @@ ze_result_t firmware::init(zes_device_handle_t device)
 	enumerated = false;
 
 	// Create a fwupd array that holds all different types of firmware updates. The AMC entry is
-	// used during device init (getAmcIndex), so this part stays eager.
-	fwupdArray = new fwupd *[FWUPD_PREFERENCE_MAX];
-	fwupdArray[FWUPD_PREFERENCE_GSC] = new gscupd();
-	fwupdArray[FWUPD_PREFERENCE_SYSMAN] = new sysmanupd();
-	fwupdArray[FWUPD_PREFERENCE_AMC] = new amcupd();
+	// used during device init (getAmcIndex), so this part stays eager. It does not depend on the
+	// device, so initializing again keeps the one already created.
+	if (fwupdArray == nullptr) {
+		fwupdArray = new fwupd *[FWUPD_PREFERENCE_MAX];
+		fwupdArray[FWUPD_PREFERENCE_GSC] = new gscupd();
+		fwupdArray[FWUPD_PREFERENCE_SYSMAN] = new sysmanupd();
+		fwupdArray[FWUPD_PREFERENCE_AMC] = new amcupd();
+	}
 
 	return ZE_RESULT_SUCCESS;
 }
@@ -922,10 +996,15 @@ ze_result_t firmware::init(zes_device_handle_t device)
  * zesDeviceEnumFirmwares and zesFirmwareGetProperties talk to the GSC over MEI, which costs
  * ~1 s per device as root on some platforms. Only firmware version queries and updates need
  * the result, so every method that reads updateFWCmds calls this instead of init() doing it.
- * The outcome of the first attempt is kept, so a device is not re-queried.
+ * The outcome of the first attempt is kept, so a device is not re-queried. An enumeration after
+ * init() starts from nothing: no name, handle or version from an earlier one is kept.
+ *
+ * Every firmware is queried even when an earlier one fails or has a name not known here, so one
+ * firmware never hides the ones listed after it; a device in survivability mode may not answer for
+ * every firmware it lists.
  *
  * @retval ZE_RESULT_SUCCESS  Firmware handles and versions are populated (possibly none).
- * @retval other              The error from the first enumeration or property query.
+ * @retval other              The error from the enumeration, or from the first failed property query.
  */
 ze_result_t firmware::ensureEnumerated()
 {
@@ -934,16 +1013,91 @@ ze_result_t firmware::ensureEnumerated()
 	}
 	enumerated = true;
 
+	firmwareListed = false;
+	enumeratedNames.clear();
+	for (uint32_t i = 0; i < MAX_FW_TYPE; i++) {
+		updateFWCmds[i].firmwareHandle = nullptr;
+		updateFWCmds[i].name.clear();
+		updateFWCmds[i].version.clear();
+	}
+	delete[] firmwareList;
+	firmwareList = nullptr;
+	firmwareCount = 0;
+
 	if (zesDevice == nullptr) {
 		enumResult = ZE_RESULT_ERROR_UNINITIALIZED;
 		return enumResult;
 	}
 
 	enumResult = enumFirmwares(zesDevice);
-	for (uint32_t i = 0; enumResult == ZE_RESULT_SUCCESS && i < firmwareCount; i++) {
-		enumResult = getProperties(firmwareList[i]);
+	if (enumResult != ZE_RESULT_SUCCESS) {
+		return enumResult;
+	}
+	firmwareListed = true;
+	for (uint32_t i = 0; i < firmwareCount; i++) {
+		ze_result_t result = getProperties(firmwareList[i]);
+		if (result != ZE_RESULT_SUCCESS && enumResult == ZE_RESULT_SUCCESS) {
+			enumResult = result;
+		}
 	}
 	return enumResult;
+}
+
+/**
+ * @brief Describes what the firmware enumeration found, to explain why a firmware type is missing
+ *
+ * @return std::string The names the device reported, or why there are none
+ */
+std::string firmware::describeEnumerated() const
+{
+	if (enumeratedNames.empty()) {
+		if (!firmwareListed) {
+			return std::string("firmware enumeration failed: ") + std::string(l0_error_to_string(enumResult));
+		}
+		if (firmwareCount == 0) {
+			return "it exposes no firmware";
+		}
+		// Every property query failed: the device lists firmware, but none of it could be read.
+		return "it lists " + std::to_string(firmwareCount) +
+			   " firmware, but none could be read: " + std::string(l0_error_to_string(enumResult));
+	}
+
+	std::string names;
+	for (const auto &name : enumeratedNames) {
+		if (!names.empty()) {
+			names += ", ";
+		}
+		names += name;
+	}
+	return "it exposes: " + names;
+}
+
+/**
+ * @brief Tells whether Level Zero Sysman offers a firmware type on this device
+ *
+ * The firmware is enumerated first if it has not been yet. A device in survivability mode may offer only
+ * part of its firmware, or in flash override mode only the FDO image.
+ *
+ * @param [in] fwName Firmware type, as passed to updatefw -t, e.g. GFX
+ * @param [out] exposed When the type is not offered and this is not null, what the device does offer
+ * @return true when the device has a Sysman handle for the type
+ */
+bool firmware::offersFirmware(const std::string &fwName, std::string *exposed)
+{
+	TRACING();
+	std::ignore = ensureEnumerated();
+	for (uint32_t i = 0; i < MAX_FW_TYPE; i++) {
+		if (!STRCASECMP(fwName.c_str(), updateFWCmds[i].fwName.c_str())) {
+			if (updateFWCmds[i].firmwareHandle != nullptr) {
+				return true;
+			}
+			break;
+		}
+	}
+	if (exposed != nullptr) {
+		*exposed = describeEnumerated();
+	}
+	return false;
 }
 
 /**

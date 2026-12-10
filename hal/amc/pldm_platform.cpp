@@ -308,11 +308,13 @@ uint8_t pldm::pfGetPdrRepositoryInfo()
  * @brief Retrieves all PDRs from the PDR repository
  *
  * Sends repeated Get PDR commands to retrieve all PDRs from the repository
- * and stores them in the PDR manager.
+ * and stores them in the PDR manager. If stopWhen is set, enumeration
+ * stops as soon as a retrieved PDR satisfies the predicate.
  *
+ * @param[in] stopWhen Optional predicate; enumeration stops at the first matching PDR
  * @return uint8_t PLDM_SUCCESS on success, PLDM_ERROR on failure
  */
-uint8_t pldm::pfGetTotalPdrs()
+uint8_t pldm::pfGetTotalPdrs(const PdrStopPredicate &stopWhen)
 {
 	TRACING();
 	mPdrManager.clear();
@@ -328,6 +330,14 @@ uint8_t pldm::pfGetTotalPdrs()
 		if (pfMonCtrlCmd(cmd, size) != PLDM_SUCCESS) {
 			ERR("Failed to retrieve PDR record {}\n", i);
 			return PLDM_ERROR;
+		}
+		if (stopWhen && !mPdrManager.getPdrRecords().empty() && stopWhen(mPdrManager.getPdrRecords().back())) {
+			DBG("Found requested PDR after {} records\n", i + 1);
+			break;
+		}
+		// nextRecordHandle == 0 marks the last record in the repository (DSP0248)
+		if (pfPdrReq.recordHandle == 0) {
+			break;
 		}
 	}
 	return PLDM_SUCCESS;
@@ -436,7 +446,7 @@ uint8_t pldm::pfGetSensorValuesByUnit(sensorUnits unit)
  *
  * @return uint8_t PLDM_SUCCESS on success, PLDM_ERROR on failure
  */
-uint8_t pldm::pfMonCtrlInitialize()
+uint8_t pldm::pfMonCtrlInitialize(const PdrStopPredicate &stopWhen)
 {
 	TRACING();
 	if (pfGetPdrRepositoryInfo() != PLDM_SUCCESS) {
@@ -444,7 +454,7 @@ uint8_t pldm::pfMonCtrlInitialize()
 		return PLDM_ERROR;
 	}
 
-	if (pfGetTotalPdrs() != PLDM_SUCCESS) {
+	if (pfGetTotalPdrs(stopWhen) != PLDM_SUCCESS) {
 		ERR("Failed to get total PDRs\n");
 		return PLDM_ERROR;
 	}
@@ -465,7 +475,10 @@ uint8_t pldm::getSensorInfoById(uint16_t sensorId)
 {
 	TRACING();
 
-	uint8_t ret = pfMonCtrlInitialize();
+	uint8_t ret = pfMonCtrlInitialize([sensorId](const PdrRecord &pdr) {
+		return pdr.header.type == PLDM_NUMERIC_SENSOR_PDR && pdr.data.size() >= sizeof(pldmNumericSensorValuePdr) &&
+			   reinterpret_cast<const pldmNumericSensorValuePdr *>(pdr.data.data())->sensorId == sensorId;
+	});
 	if (ret != PLDM_SUCCESS) {
 		ERR("Failed to initialize PFMonCtrl\n");
 		return PLDM_ERROR;

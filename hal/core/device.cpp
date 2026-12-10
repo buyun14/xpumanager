@@ -5,6 +5,7 @@
  */
 
 #include "device.h"
+#include <dynload.h>
 #include "firmware.h"
 #include "utility/compat/format.h"
 #include <cinttypes>
@@ -25,7 +26,7 @@
  */
 device::device()
 	: zeDriver(nullptr), zesDriver(nullptr), context(nullptr), zeDevice(0), zesDevice(0), deviceCount(0),
-	  deviceProperties{}, igpu(false), survMode(false), amc(0), drmDevPath{}, firmwareInstance(new firmware())
+	  deviceProperties{}, igpu(false), amc(0), drmDevPath{}, firmwareInstance(new firmware())
 {}
 
 /**
@@ -61,6 +62,29 @@ device::~device()
 }
 
 /**
+ * @brief Reads the device properties from the compute runtime only, without sysman's fallback.
+ *
+ * For a field sysman's core properties leave unset (maxMemAllocSize, physicalEUSimdWidth, the
+ * ECC flag) or a pNext extension it ignores (EU count, IP version): with sysman's copy the value
+ * would read as a real 0.
+ *
+ * @param[in]  dev       The compute device handle; null when the compute runtime is not initialized.
+ * @param[out] zeDevProp Receives the properties, pNext chain included.
+ *
+ * @retval ZE_RESULT_SUCCESS                    The compute runtime answered.
+ * @retval ZE_RESULT_ERROR_UNINITIALIZED        @p dev is null: the run has no compute runtime for this device.
+ * @retval ZE_RESULT_ERROR_SURVIVABILITY_MODE_DETECTED The device is in survivability mode.
+ * @retval ZE_RESULT_ERROR_*                    zeDeviceGetProperties() failed.
+ */
+ze_result_t device::getComputeDevProps(ze_device_handle_t dev, ze_device_properties_t *zeDevProp)
+{
+	if (dev == nullptr) {
+		return isInSurvMode() ? ZE_RESULT_ERROR_SURVIVABILITY_MODE_DETECTED : ZE_RESULT_ERROR_UNINITIALIZED;
+	}
+	return getDevProps(dev, zeDevProp);
+}
+
+/**
  * @brief Retrieves and prints Level Zero device properties.
  *
  * This function retrieves the properties of a Level Zero device and prints them to the debug output.
@@ -73,17 +97,16 @@ device::~device()
 ze_result_t device::getDevProps(ze_device_handle_t dev, ze_device_properties_t *zeDevProp)
 {
 	TRACING();
+	if (zeDevProp == nullptr) {
+		ERR("Invalid device properties pointer\n");
+		return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+	}
 	if (dev == nullptr) {
 		if (isInSurvMode()) {
 			DBG("  - Device in survivability mode: {}\n", getBDFStr().c_str());
 			return ZE_RESULT_ERROR_SURVIVABILITY_MODE_DETECTED;
 		}
-		DBG(" - Device is not initialized\n");
-		return ZE_RESULT_ERROR_UNINITIALIZED;
-	}
-	if (zeDevProp == nullptr) {
-		ERR("Invalid device properties pointer\n");
-		return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+		return getSysmanCoreProps(zeDevProp);
 	}
 
 	ze_result_t result = zeDeviceGetProperties(dev, zeDevProp);
@@ -142,6 +165,34 @@ ze_result_t device::getDevProps(ze_device_handle_t dev, ze_device_properties_t *
 	DBG("  - Name: {}\n", zeDevProp->name);
 
 	return result;
+}
+
+/**
+ * @brief Core device properties without the compute runtime.
+ *
+ * zes_device_properties_t embeds a ze_device_properties_t, so sysman answers
+ * for a device whose core handle is null because zeInit never ran. It leaves
+ * maxMemAllocSize and physicalEUSimdWidth at 0 and fills no pNext extension;
+ * the caller's stype and pNext are kept.
+ *
+ * @param[in,out] zeDevProp  Receives the properties.
+ *
+ * @retval ZE_RESULT_SUCCESS  Filled from sysman.
+ * @retval ZE_RESULT_ERROR_*  zesDeviceGetProperties failed.
+ */
+ze_result_t device::getSysmanCoreProps(ze_device_properties_t *zeDevProp)
+{
+	zes_device_properties_t zesProps{};
+	zesProps.stype = ZES_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+	const ze_result_t result = zesGetDevProps(zesDevice, &zesProps);
+	if (result != ZE_RESULT_SUCCESS) {
+		return result;
+	}
+	void *const pNext = zeDevProp->pNext;
+	*zeDevProp = zesProps.core;
+	zeDevProp->stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+	zeDevProp->pNext = pNext;
+	return ZE_RESULT_SUCCESS;
 }
 
 /**
@@ -480,14 +531,20 @@ ze_result_t device::getCmdQueueProps(ze_device_handle_t dev, ze_command_queue_gr
  * @param zeMemProps A pointer to a pointer to a structure to store the memory properties.
  * @param memPropsCount A pointer to a variable to store the number of memory properties.
  *
- * @return ze_result_t indicating success or failure.
+ * @retval ZE_RESULT_SUCCESS             The properties were read.
+ * @retval ZE_RESULT_ERROR_UNINITIALIZED @p dev is null: the run has no compute runtime for this device.
+ * @retval ZE_RESULT_ERROR_*             Survivability mode, invalid arguments, or the driver failed.
  */
 ze_result_t device::getMemProps(ze_device_handle_t dev, ze_device_memory_properties_t **zeMemProps,
 								uint32_t *memPropsCount)
 {
 	if (dev == nullptr) {
-		ERR("Failed to get memory properties: device handle is NULL -- device may be in survivability mode\n");
-		return ZE_RESULT_ERROR_SURVIVABILITY_MODE_DETECTED;
+		if (isInSurvMode()) {
+			ERR("Failed to get memory properties: device is in survivability mode\n");
+			return ZE_RESULT_ERROR_SURVIVABILITY_MODE_DETECTED;
+		}
+		DBG("No compute handle: memory properties need the compute runtime\n");
+		return ZE_RESULT_ERROR_UNINITIALIZED;
 	}
 
 	if (memPropsCount == nullptr) {
@@ -681,8 +738,9 @@ ze_result_t device::getDriverProperties(ze_driver_properties_t *driverProps)
  * that names no release.
  *
  * @param [out] version Receives the driver version string on success; untouched otherwise.
- * @retval ZE_RESULT_SUCCESS              Version string retrieved.
- * @retval ZE_RESULT_ERROR_UNINITIALIZED  No core Level Zero driver handle.
+ * @retval ZE_RESULT_SUCCESS              Version string retrieved; without zeInit, from the
+ *                                        file name of the driver library zesInit loaded.
+ * @retval ZE_RESULT_ERROR_UNINITIALIZED  No core driver handle, and no versioned library name.
  * @retval ZE_RESULT_ERROR_*              A Level Zero query failed.
  */
 ze_result_t device::getDriverVersionString(std::string &version)
@@ -690,6 +748,11 @@ ze_result_t device::getDriverVersionString(std::string &version)
 	TRACING();
 
 	if (zeDriver == nullptr) {
+		// Without zeInit the version comes from the driver library zesInit loaded.
+		if (auto loaded = loadedGpuDriverVersion()) {
+			version = std::move(*loaded);
+			return ZE_RESULT_SUCCESS;
+		}
 		DBG("No core Level Zero driver handle, driver version unavailable\n");
 		return ZE_RESULT_ERROR_UNINITIALIZED;
 	}
@@ -883,8 +946,12 @@ ze_result_t device::getDeviceHealth(zes_device_health_status_ext_t *pHealth)
 
 	ze_result_t result = zesDeviceGetHealthStatusExt(zesDevice, pHealth);
 	if (result != ZE_RESULT_SUCCESS) {
-		if (result == ZE_RESULT_ERROR_UNSUPPORTED_FEATURE) {
-			DBG("Device health status unsupported by driver. 0x{:X} ({})\n", result, l0_error_to_string(result));
+		// UNSUPPORTED_FEATURE comes from a loader without the extension, or from a single driver
+		// without it that the loader calls directly; NOT_AVAILABLE from a runtime that cannot read
+		// the status on this device. Callers report either as no value.
+		if (result == ZE_RESULT_ERROR_UNSUPPORTED_FEATURE || result == ZE_RESULT_ERROR_NOT_AVAILABLE ||
+			result == ZE_RESULT_ERROR_UNINITIALIZED) {
+			DBG("Device health status not available. 0x{:X} ({})\n", result, l0_error_to_string(result));
 		} else {
 			ERR("Failed to get device health status. 0x{:X} ({})\n", result, l0_error_to_string(result));
 		}
@@ -1013,10 +1080,19 @@ ze_result_t device::init(ze_driver_handle_t zeD, zes_driver_handle_t zesD, ze_de
 	// Now we have to match zesDevice with zeDevices. The way to do this is to match UUIDs of Ze and Zes devices.
 	for (uint32_t j = 0; j < totalZesDeviceCount; ++j) {
 		zes_device_properties_t tempProperties = {};
+		tempProperties.stype = ZES_STRUCTURE_TYPE_DEVICE_PROPERTIES;
 
-		result = zesGetDevProps(totalZesDevices[j], &tempProperties);
-		if (result != ZE_RESULT_SUCCESS) {
-			return result;
+		// totalZesDevices also holds the devices in survivability mode, which refuse the query with
+		// ZE_RESULT_ERROR_SURVIVABILITY_MODE_DETECTED. Such a device has no zeDevice and so cannot be the match:
+		// skip it rather than failing this healthy device. Any other failure is unexpected, so it is logged; if
+		// that device was the match, the error below reports that none was found.
+		const ze_result_t propsResult = zesDeviceGetProperties(totalZesDevices[j], &tempProperties);
+		if (propsResult != ZE_RESULT_SUCCESS) {
+			if (propsResult != ZE_RESULT_ERROR_SURVIVABILITY_MODE_DETECTED) {
+				DBG("Skipping Sysman device {} while matching UUIDs: its properties cannot be read. 0x{:X} ({})\n", j,
+					propsResult, l0_error_to_string(propsResult));
+			}
+			continue;
 		}
 
 		// Compare the UUIDs of the devices
@@ -1149,9 +1225,11 @@ ze_result_t device::smDevInit(zes_driver_handle_t zesDri, zes_device_handle_t ze
 		ERR("Failed to initialize page offline module with sysman device context.\n");
 	}
 
-	// Initialize Power experimental instance and check if it's supported
-	if (powerExpInstance.init(zesDriver, zesDevice) != ZE_RESULT_SUCCESS) {
-		ERR("Failed to initialize Power experimental instance.\n");
+	// The CPU visible (BAR1) memory checks for its extension on the first read. Its use is reported
+	// only by the Xe kernel driver on Linux; elsewhere the extension leaves it 0.
+	const bool cpuVisibleUsageReported = GETBOUNDPCIDRIVERNAME(pciInstance.getBDFStr()) == "xe";
+	if (cpuVisibleMemoryInstance.init(zesDriver, zesDevice, cpuVisibleUsageReported) != ZE_RESULT_SUCCESS) {
+		DBG("Failed to initialize CPU visible memory module with sysman device context.\n");
 	}
 
 	return ZE_RESULT_SUCCESS;

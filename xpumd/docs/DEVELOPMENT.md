@@ -48,18 +48,12 @@ make build
 ## Running
 
 ```bash
-sudo ./dist/xpumd --config config-example.yaml
+sudo ./dist/xpumd --config config-minimal.yaml
 ```
 
 > [!NOTE]
 > Extra privileges are required to get all the metrics, but some metrics
 > are available also without `sudo`, see [Metrics](../README.md#metrics).
-
-> [!NOTE]
-> If not running this through normal user session, one may need to specify
-> `intel_xpu_info` exporter socket directory with e.g. `XDG_RUNTIME_DIR=$PWD`
-> environment variable (or full socket path with the
-> `exporters.intel_xpu_info.endpoint` config option).
 
 ## Testing Prometheus exporter
 
@@ -75,6 +69,19 @@ curl --no-progress-meter http://localhost:8080/metrics
 > `--set exporters.prometheus.endpoint=0.0.0.0:8080` option.
 
 ## Testing device info exporter
+
+
+Use config file that enables additional XPUMD features:
+
+```bash
+sudo ./dist/xpumd --config config-example.yaml
+```
+
+> [!NOTE]
+> If not running this through normal user session, one may need to specify
+> `intel_xpu_info` exporter socket directory with e.g. `XDG_RUNTIME_DIR=$PWD`
+> environment variable (or full socket path with the
+> `exporters.intel_xpu_info.endpoint` config option).
 
 In another terminal, run the test client to receive device health information and changes:
 
@@ -150,6 +157,19 @@ Map the modified config inside container, and ask daemon to use it:
 
 ```bash
 docker run -it --rm --user 0 --cap-drop ALL --cap-add PERFMON --cap-add NET_ADMIN \
+  --volume $PWD/config-example.yaml:/etc/xpumd/config.yaml:ro \
+  --device /dev/dri --publish 8080:8080 registry.local/xpumd:latest \
+  --config /etc/xpumd/config.yaml
+```
+
+Collecting the GPU info logs (after setting `info_logs.enabled: true` in
+the config) needs also the host tracefs mounted writable, without AppArmor /
+SELinux confinement:
+
+```bash
+docker run -it --rm --user 0 --cap-drop ALL --cap-add PERFMON --cap-add NET_ADMIN \
+  --volume /sys/kernel/tracing:/sys/kernel/tracing \
+  --security-opt apparmor=unconfined --security-opt label=disable \
   --volume $PWD/config-example.yaml:/etc/xpumd/config.yaml:ro \
   --device /dev/dri --publish 8080:8080 registry.local/xpumd:latest \
   --config /etc/xpumd/config.yaml

@@ -11,3 +11,9 @@
 bool hasCapability(UNUSED Capability cap) noexcept { return true; }
 
 bool canReadWrite(UNUSED const std::string &path) noexcept { return true; }
+
+Privilege currentPrivileges()
+{
+	// No equivalent split on Windows: every command was always permitted.
+	return Privilege::ALL;
+}

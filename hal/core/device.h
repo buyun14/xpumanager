@@ -27,8 +27,8 @@
 #include "standby.h"
 #include "temperature.h"
 #include "vf.h"
+#include "cpu_visible_memory.h"
 #include "offline_page.h"
-#include "powerexp.h"
 #include "device_health_ext.h"
 
 struct devProps
@@ -83,7 +83,8 @@ private:
 	uint32_t deviceCount;
 	devProps deviceProperties;
 	bool igpu;
-	bool survMode;
+	// ZES_DEVICE_STATE_EXT_FLAG_* values from the device state extension; 0, an unknown state, until it is read.
+	zes_device_state_ext_flags_t devState = 0;
 	bool pciOnly = false; // built by pciOnlyInit(): no Level Zero handles at all
 	int amc;
 	char drmDevPath[MAX_PATH];
@@ -108,7 +109,7 @@ private:
 	vf vfInstance;
 	metric metricInstance;
 	pageOffline pageOfflineInstance;
-	powerExp powerExpInstance;
+	cpuVisibleMemory cpuVisibleMemoryInstance;
 
 public:
 	device();
@@ -118,6 +119,8 @@ public:
 	void printExtMemTypeFlags(const char *flagName, ze_external_memory_type_flags_t flag);
 
 	ze_result_t getDevProps(ze_device_handle_t dev, ze_device_properties_t *zeDevProp);
+	[[nodiscard]] ze_result_t getComputeDevProps(ze_device_handle_t dev, ze_device_properties_t *zeDevProp);
+	ze_result_t getSysmanCoreProps(ze_device_properties_t *zeDevProp);
 	ze_result_t getComputeProps(ze_device_handle_t dev, ze_device_compute_properties_t *zeComputeProps);
 	ze_result_t getModuleProps(ze_device_handle_t dev, ze_device_module_properties_t *zeModuleProps);
 	ze_result_t getMemAccessProps(ze_device_handle_t dev, ze_device_memory_access_properties_t *zeMemAccessProps);
@@ -147,8 +150,13 @@ public:
 	bool hasAmc() const { return amc != -1; }
 	std::string getDrmDevPath() const { return std::string(drmDevPath); }
 	bool isBDF(const char *bdf);
-	void setSurvivabilityMode(bool mode) { survMode = mode; }
-	bool isInSurvMode() { return survMode; }
+	void setDevState(zes_device_state_ext_flags_t flags) { devState = flags; }
+	[[nodiscard]] zes_device_state_ext_flags_t getDevState() const { return devState; }
+	// Flash override (FDO) mode is a survivability mode too; xe reports both flags for it.
+	bool isInSurvMode()
+	{
+		return (devState & (ZES_DEVICE_STATE_EXT_FLAG_SURVIVABILITY | ZES_DEVICE_STATE_EXT_FLAG_FLASH_OVERRIDE)) != 0;
+	}
 	void addInfo(std::vector<devInfo> *devList, uint32_t devIndex);
 
 	ze_result_t init(ze_driver_handle_t zeD, zes_driver_handle_t zesD, ze_device_handle_t zeHdl,
@@ -165,6 +173,7 @@ public:
 	ze_result_t getSubdeviceProperties(uint32_t tileId, zes_subdevice_exp_properties_t &subdeviceProps);
 
 	pci *getPCI() { return &pciInstance; }
+	[[nodiscard]] zes_device_handle_t getZesDevice() const { return zesDevice; }
 	process *getProcess() { return &processInstance; }
 	ecc *getECC() { return &eccInstance; }
 	enginegroup *getEngineGroup() { return &enginegroupInstance; }
@@ -180,7 +189,7 @@ public:
 	temperature *getTemperature() { return &temperatureInstance; }
 	vf *getVF() { return &vfInstance; }
 	pageOffline *getPageOffline() { return &pageOfflineInstance; }
-	powerExp *getPowerExp() { return &powerExpInstance; }
+	cpuVisibleMemory *getCpuVisibleMemory() { return &cpuVisibleMemoryInstance; }
 
 	void getBDF(bdfID &bdf) const;
 	std::string getBDFStr();

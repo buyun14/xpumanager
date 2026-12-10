@@ -2,7 +2,7 @@ Query
 =====
 
 Print a report of the main attributes of each GPU, as an indented ``Key : Value`` listing:
-identity, PCI link, clock throttle reasons, memory, utilization, temperatures, power and
+identity, PCI link, clock throttle reasons, memory, utilization, ECC, temperatures, power and
 clocks, and the processes using the device. Use :doc:`discovery`
 for static detail such as compute resources and firmware components, and ``--query-gpu``
 or :doc:`dump` for any single metric. The report can be restricted to chosen sections, written as JSON,
@@ -89,7 +89,7 @@ PCI part of the report, and memory utilization appears under both ``MEMORY`` and
      - Report content
    * - ``IDENTITY``
      - Product name and brand, stepping, index, DRM minor number, serial number, UUID, GFX
-       firmware version, board part number, device state, whether the device is a physical or
+       firmware version, board part number, device state, persistence mode, whether the device is a physical or
        an SR-IOV virtual function, the recovery action it needs, and the PCI address
    * - ``MEMORY``
      - Memory total, used and free, memory type, number of channels and bus width, and memory
@@ -97,8 +97,8 @@ PCI part of the report, and memory utilization appears under both ``MEMORY`` and
    * - ``UTILIZATION``
      - GPU, memory, compute, render, media and copy engine utilization
    * - ``TEMPERATURE``
-     - GPU core and memory temperatures and their configured shutdown and slowdown
-       temperatures
+     - GPU core and memory temperatures, the configured GPU shutdown and slowdown
+       temperatures, and the configured memory slowdown temperature
    * - ``POWER``
      - Power draw and the current power limit
    * - ``CLOCK``
@@ -107,6 +107,10 @@ PCI part of the report, and memory utilization appears under both ``MEMORY`` and
    * - ``PCI``
      - PCI address fields, class code and IDs, the physical slot, link generation and width
        (maximum and current), and throughput
+   * - ``ECC``
+     - ECC mode and aggregate error counts, in total and by RAS category: memory, PCIe, SoC
+       internal, compute, fabric and scale errors (xe), or cache and non-compute errors, resets,
+       programming errors and driver errors (i915)
    * - ``EU_ARRAY``
      - Nothing in this report. Use ``--query-gpu eu.active,eu.stall,eu.idle`` for the EU array
        figures
@@ -153,7 +157,9 @@ From an Intel Arc B580 run by a non-root user.
        GFX Firmware Version                  : N/A (requires read-write access to /dev/mei1)
        Platform Info
            Slot Number                       : N/A
+           Peer Type                         : Direct Connected
        Device State                          : normal
+       Persistence Mode                      : Disabled
        GPU Virtualization Mode
            Virtualization Mode               : physical
            Enabled VFs                       : 0
@@ -215,12 +221,17 @@ From an Intel Arc B580 run by a non-root user.
            Video                             : 0.00 %
            Video Enhancement                 : 0.00 %
            Copy                              : 0.00 %
+       ECC Mode
+           Current                           : Disabled
+       ECC Errors
+           Aggregate
+               Correctable                   : N/A
+               Uncorrectable                 : N/A
        Temperature
            GPU Current Temp                  : 30.00 C
            GPU Shutdown Temp                 : 130 C
            GPU Slowdown Temp                 : 105 C
            Memory Current Temp               : 48.00 C
-           Memory Shutdown Temp              : 100 C
            Memory Slowdown Temp              : 85 C
        GPU Power Readings
            Average Power Draw                : 59.34 W
@@ -382,13 +393,38 @@ Identity
 
        Source: discovery PCI Slot
      - Physical slot the platform firmware names for the device, e.g. ``GPU Board Slot2``. ``N/A`` when the firmware names none, as on most desktop boards.
+   * - Platform Info > Peer Type
+
+       ``platform_info.peer_type``
+     - Section: ``PCI``
+
+       Source: fixed
+     - What the GPU's fabric links end at. Always ``Direct Connected``: the supported GPUs have no fabric interconnect, so there is no fabric switch between peers.
    * - Device State
 
        ``device_state``
      - Section: ``IDENTITY``
 
        Source: device
-     - ``normal``, or ``survivability`` for a device whose firmware needs recovery.
+     - The state the driver reports: ``normal``, ``survivability mode``, ``survivability mode (FDO)``,
+       ``wedged``, ``power off pending``, ``GPU lost``, ``driver not loaded``, or ``unknown`` when the
+       driver cannot tell. See :ref:`device states <query-device-states>`.
+   * - Persistence Mode
+
+       ``persistence_mode``
+     - Section: ``IDENTITY``
+
+       Source: ``persistence.mode``
+     - Whether the device is kept powered with no clients, from its Level Zero standby mode.
+       ``Enabled`` when the standby mode is ``never``: the device stays in D0. ``Disabled`` when it
+       is ``default``: the device may drop to a lower power state when idle. Set it with
+       ``config --standby``. The setting lasts until changed, but not across a reboot or a reload
+       of the kernel driver, which puts back the driver's default.
+
+       An ``xpu-smi`` command that samples telemetry (for example ``--query-gpu utilization.gpu``
+       or ``dump``) sets the standby mode to ``never`` while it runs, then restores the earlier
+       mode on exit. While such a command runs, another ``xpu-smi`` process reports ``Enabled``,
+       and a standby mode changed in the meantime is overwritten when the command exits.
    * - GPU Virtualization Mode > Virtualization Mode
 
        ``gpu_virtualization_mode.virtualization_mode``
@@ -409,7 +445,7 @@ Identity
      - Section: ``IDENTITY``
 
        Source: ``recovery_action``
-     - What the driver says the device needs to keep working: ``None``, ``Reset`` (for example a wedged device) or ``Reset to repair``. A device in survivability mode shows ``Firmware update and GPU reset``.
+     - What the driver says the device needs to keep working: ``None``, ``Reset`` (for example a wedged device) or ``Reset to repair``. A device whose state is not normal shows the action that state needs instead, see :ref:`device states <query-device-states>`.
    * - Row
      - Details
      - Meaning
@@ -511,41 +547,6 @@ Identity
 
        Source: ``pcie.link.width.host_max``
      - Maximum PCIe link width of the root port the device is under (Linux sysfs).
-   * - PCI > PCIe Errors > Correctable
-
-       ``pci.pcie_errors.correctable``
-     - Section: ``PCI``
-
-       Source: ``pcie.errors.correctable``
-     - PCIe correctable errors the device's function reported since it was enumerated (AER, Linux). Left out where the function has no AER counters, as the B580 GPU function, whose switch ports carry them.
-   * - PCI > PCIe Errors > Non-Fatal
-
-       ``pci.pcie_errors.non_fatal``
-     - Section: ``PCI``
-
-       Source: ``pcie.errors.non_fatal``
-     - PCIe uncorrectable non-fatal errors since enumeration (AER, Linux).
-   * - PCI > PCIe Errors > Fatal
-
-       ``pci.pcie_errors.fatal``
-     - Section: ``PCI``
-
-       Source: ``pcie.errors.fatal``
-     - PCIe uncorrectable fatal errors since enumeration (AER, Linux).
-   * - PCI > PCIe Errors > Replay Number Rollovers
-
-       ``pci.pcie_errors.replay_number_rollovers``
-     - Section: ``PCI``
-
-       Source: ``pcie.errors.replay_rollovers``
-     - Times the link's REPLAY_NUM counter rolled over, a correctable link error (AER, Linux).
-   * - PCI > PCIe Errors > Replay Timer Timeouts
-
-       ``pci.pcie_errors.replay_timer_timeouts``
-     - Section: ``PCI``
-
-       Source: ``pcie.errors.replay_timeouts``
-     - Times the link's replay timer expired, a correctable link error (AER, Linux).
    * - PCI > Tx Throughput
 
        ``pci.tx_throughput``
@@ -763,7 +764,34 @@ Memory and compute
        Unit: MiB
 
        Source: ``pci.bar.memory.size``
-     - Size of the device's largest memory BAR, the window through which the host reaches its local memory. Nothing reports how much of it is in use.
+     - Size of the device's largest memory BAR, the window through which the host reaches its local memory.
+   * - BAR Memory > CPU Visible
+
+       ``bar_memory.cpu_visible``
+     - Section: ``PCI``
+
+       Unit: MiB
+
+       Source: ``pci.bar.memory.cpu_visible``
+     - CPU visible (BAR1) size of the device local memory: the part the host can reach through the BAR, summed over the device's local memory modules. It is at most the device memory, so on a full BAR system, where the BAR is larger than the device memory, it is smaller than ``Total``. ``Used`` and ``Free`` add up to it. Read through the same extension as ``Used``, with the same requirements. Printed where the driver supplies it; ``--verbose`` prints ``Not Supported`` where it does not.
+   * - BAR Memory > Used
+
+       ``bar_memory.used``
+     - Section: ``PCI``
+
+       Unit: MiB
+
+       Source: ``pci.bar.memory.used``
+     - Device local memory in use through the CPU visible (BAR1) window, summed over the device's local memory modules. Read through the experimental Level Zero sysman extension ``ZES_intel_experimental_memory_cpu_visible_state``, so it needs an extensions build and a runtime that advertises it. Printed where the driver supplies it; ``--verbose`` prints ``Not Supported`` where it does not. The runtime reports it only for devices on the Xe kernel driver.
+   * - BAR Memory > Free
+
+       ``bar_memory.free``
+     - Section: ``PCI``
+
+       Unit: MiB
+
+       Source: ``pci.bar.memory.free``
+     - Free CPU visible (BAR1) memory: ``CPU Visible`` minus ``Used``. Printed where the driver supplies it; ``--verbose`` prints ``Not Supported`` where it does not.
    * - BAR Memory > Resizable BAR
 
        ``bar_memory.resizable_bar``
@@ -915,6 +943,194 @@ Measured over the sampling window. Engine utilization needs ``CAP_PERFMON``; wit
        Source: ``utilization.copy``
      - Busiest copy engine.
 
+ECC
+~~~
+
+Error counts come from the driver's RAS counters and need root. A category the device does not report is left out, of the text and the JSON alike; ``--verbose`` prints it.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 25 45
+
+   * - Row
+     - Details
+     - Meaning
+   * - ECC Mode > Current
+
+       ``ecc_mode.current``
+     - Section: ``ECC``
+
+       Source: ``ecc.mode.current``
+     - ``Enabled`` or ``Disabled``.
+   * - ECC Mode > Pending
+
+       ``ecc_mode.pending``
+     - Section: ``ECC``
+
+       Source: ``ecc.mode.pending``
+     - ECC state after the next reset: ``Enabled`` or ``Disabled``. Printed where the driver supplies it; ``--verbose`` prints ``Not Supported`` where it says the device does not. CRI's ECC is not configurable.
+   * - ECC Errors > Aggregate > Correctable
+
+       ``ecc_errors.aggregate.correctable``
+     - Section: ``ECC``
+
+       Source: ``ecc.errors.corrected.aggregate.total``
+     - Correctable errors across every hardware RAS category.
+   * - ECC Errors > Aggregate > Uncorrectable
+
+       ``ecc_errors.aggregate.uncorrectable``
+     - Section: ``ECC``
+
+       Source: ``ecc.errors.uncorrected.aggregate.total``
+     - Uncorrectable errors across every hardware RAS category.
+   * - ECC Errors > Aggregate > Memory Correctable
+
+       ``ecc_errors.aggregate.memory_correctable``
+     - Section: ``ECC``
+
+       Source: ``ras.memory.errors.correctable``
+     - Correctable device memory errors. Left out where the device does not report the category; xe reports these netlink RAS categories, i915 the cache, non-compute, reset, programming and driver ones.
+   * - ECC Errors > Aggregate > Memory Uncorrectable
+
+       ``ecc_errors.aggregate.memory_uncorrectable``
+     - Section: ``ECC``
+
+       Source: ``ras.memory.errors.uncorrectable``
+     - Uncorrectable device memory errors. Left out where the device does not report the category; xe reports these netlink RAS categories, i915 the cache, non-compute, reset, programming and driver ones.
+   * - ECC Errors > Aggregate > PCIe Correctable
+
+       ``ecc_errors.aggregate.pcie_correctable``
+     - Section: ``ECC``
+
+       Source: ``ras.pcie.errors.correctable``
+     - Correctable PCIe subsystem errors. Left out where the device does not report the category; xe reports these netlink RAS categories, i915 the cache, non-compute, reset, programming and driver ones.
+   * - ECC Errors > Aggregate > PCIe Uncorrectable
+
+       ``ecc_errors.aggregate.pcie_uncorrectable``
+     - Section: ``ECC``
+
+       Source: ``ras.pcie.errors.uncorrectable``
+     - Uncorrectable PCIe subsystem errors. Left out where the device does not report the category; xe reports these netlink RAS categories, i915 the cache, non-compute, reset, programming and driver ones.
+   * - ECC Errors > Aggregate > SoC Internal Correctable
+
+       ``ecc_errors.aggregate.soc_internal_correctable``
+     - Section: ``ECC``
+
+       Source: ``ras.soc_internal.errors.correctable``
+     - Correctable SoC internal errors. Left out where the device does not report the category; xe reports these netlink RAS categories, i915 the cache, non-compute, reset, programming and driver ones.
+   * - ECC Errors > Aggregate > SoC Internal Uncorrectable
+
+       ``ecc_errors.aggregate.soc_internal_uncorrectable``
+     - Section: ``ECC``
+
+       Source: ``ras.soc_internal.errors.uncorrectable``
+     - Uncorrectable SoC internal errors. Left out where the device does not report the category; xe reports these netlink RAS categories, i915 the cache, non-compute, reset, programming and driver ones.
+   * - ECC Errors > Aggregate > Compute Correctable
+
+       ``ecc_errors.aggregate.compute_correctable``
+     - Section: ``ECC``
+
+       Source: ``ras.compute.errors.correctable``
+     - Correctable compute engine errors. Left out where the device does not report the category; xe reports these netlink RAS categories, i915 the cache, non-compute, reset, programming and driver ones.
+   * - ECC Errors > Aggregate > Compute Uncorrectable
+
+       ``ecc_errors.aggregate.compute_uncorrectable``
+     - Section: ``ECC``
+
+       Source: ``ras.compute.errors.uncorrectable``
+     - Uncorrectable compute engine errors. Left out where the device does not report the category; xe reports these netlink RAS categories, i915 the cache, non-compute, reset, programming and driver ones.
+   * - ECC Errors > Aggregate > Fabric Correctable
+
+       ``ecc_errors.aggregate.fabric_correctable``
+     - Section: ``ECC``
+
+       Source: ``ras.fabric.errors.correctable``
+     - Correctable fabric interconnect errors. Left out where the device does not report the category; xe reports these netlink RAS categories, i915 the cache, non-compute, reset, programming and driver ones.
+   * - ECC Errors > Aggregate > Fabric Uncorrectable
+
+       ``ecc_errors.aggregate.fabric_uncorrectable``
+     - Section: ``ECC``
+
+       Source: ``ras.fabric.errors.uncorrectable``
+     - Uncorrectable fabric interconnect errors. Left out where the device does not report the category; xe reports these netlink RAS categories, i915 the cache, non-compute, reset, programming and driver ones.
+   * - ECC Errors > Aggregate > Scale Correctable
+
+       ``ecc_errors.aggregate.scale_correctable``
+     - Section: ``ECC``
+
+       Source: ``ras.scale.errors.correctable``
+     - Correctable scale fabric errors. Left out where the device does not report the category; xe reports these netlink RAS categories, i915 the cache, non-compute, reset, programming and driver ones.
+   * - ECC Errors > Aggregate > Scale Uncorrectable
+
+       ``ecc_errors.aggregate.scale_uncorrectable``
+     - Section: ``ECC``
+
+       Source: ``ras.scale.errors.uncorrectable``
+     - Uncorrectable scale fabric errors. Left out where the device does not report the category; xe reports these netlink RAS categories, i915 the cache, non-compute, reset, programming and driver ones.
+   * - ECC Errors > Aggregate > Cache Correctable
+
+       ``ecc_errors.aggregate.cache_correctable``
+     - Section: ``ECC``
+
+       Source: ``ras.cache.errors.correctable``
+     - Correctable cache errors.
+   * - ECC Errors > Aggregate > Cache Uncorrectable
+
+       ``ecc_errors.aggregate.cache_uncorrectable``
+     - Section: ``ECC``
+
+       Source: ``ras.cache.errors.uncorrectable``
+     - Uncorrectable cache errors.
+   * - ECC Errors > Aggregate > Non-Compute Correctable
+
+       ``ecc_errors.aggregate.non_compute_correctable``
+     - Section: ``ECC``
+
+       Source: ``ras.non_compute.errors.correctable``
+     - Correctable errors outside the compute engines.
+   * - ECC Errors > Aggregate > Non-Compute Uncorrectable
+
+       ``ecc_errors.aggregate.non_compute_uncorrectable``
+     - Section: ``ECC``
+
+       Source: ``ras.non_compute.errors.uncorrectable``
+     - Uncorrectable errors outside the compute engines.
+   * - ECC Errors > Aggregate > Resets
+
+       ``ecc_errors.aggregate.resets``
+     - Section: ``ECC``
+
+       Source: ``ras.reset``
+     - Device resets.
+   * - ECC Errors > Aggregate > Programming Errors
+
+       ``ecc_errors.aggregate.programming_errors``
+     - Section: ``ECC``
+
+       Source: ``ras.programming.errors``
+     - Errors caused by the work submitted, such as an invalid instruction.
+   * - ECC Errors > Aggregate > Driver Errors
+
+       ``ecc_errors.aggregate.driver_errors``
+     - Section: ``ECC``
+
+       Source: ``ras.driver.errors``
+     - Errors the driver detected in itself.
+   * - ECC Errors > Offline Pages
+
+       ``ecc_errors.offline_pages``
+     - Section: ``ECC``
+
+       Source: ``memory.offline_pages``
+     - Device memory pages the driver has retired after errors. Left out where the driver has no page-offline support.
+   * - ECC Errors > Memory Repair
+
+       ``ecc_errors.memory_repair``
+     - Section: ``ECC``
+
+       Source: ``memory.repair_status``
+     - Whether the device has had a repair performed, such as remapping faulty memory: ``Performed`` or ``Not Performed``. Left out where the driver does not track repairs.
+
 Temperature
 ~~~~~~~~~~~
 
@@ -964,6 +1180,18 @@ The shutdown and slowdown rows are configured thresholds, the ones the ``health`
 
        Source: ``temperature.gpu.max``
      - Highest temperature the driver says the GPU sensor can operate at; 125 C on CRI. Left out where the driver reports none.
+   * - Temperature > GPU T.Limit Temp
+
+       ``temperature.gpu_t_limit_temp``
+     - Section: ``TEMPERATURE``
+
+       Unit: C
+
+       Source: ``temperature.gpu.tlimit``
+     - Thermal headroom: how many degrees the GPU core is below the temperature at which its clock
+       is throttled (T.Limit), that is GPU Slowdown Temp minus GPU Current Temp. Negative once the
+       GPU is above the limit. ``N/A`` where the sensor cannot be read,
+       which on some devices needs root.
    * - Temperature > Memory Current Temp
 
        ``temperature.memory_current_temp``
@@ -974,15 +1202,6 @@ The shutdown and slowdown rows are configured thresholds, the ones the ``health`
        Source: ``temperature.memory``
      - Memory temperature. ``N/A`` on a device that exposes no memory sensor, or when the driver
        cannot read the sensor, which on some devices needs root.
-   * - Temperature > Memory Shutdown Temp
-
-       ``temperature.memory_shutdown_temp``
-     - Section: ``TEMPERATURE``
-
-       Unit: C
-
-       Source: ``temperature.memory.threshold.shutdown``
-     - Memory temperature at which the device shuts down: the configured threshold, otherwise xpu-smi's default (100 C) lowered to the driver's maximum, if lower.
    * - Temperature > Memory Slowdown Temp
 
        ``temperature.memory_slowdown_temp``
@@ -1217,7 +1436,7 @@ Reading the Report
   ``N/A (requires CAP_SYS_ADMIN)``: ``CAP_SYS_ADMIN`` for the PCIe link generation and width,
   the atomic capabilities and Resizable BAR, which come from PCI configuration space;
   ``CAP_PERFMON`` for engine utilization; read-write access to the device's ``/dev/mei*`` node
-  for the GFX firmware version. The
+  for the GFX firmware version. The ECC error counts also read ``N/A`` as a non-root user. The
   report prints no diagnostic for such a value; set ``XPU_SMI_LOG_LEVEL=DBG`` to see why one is
   missing.
 - Measured values (power draw, utilization, throughput, bandwidth) are averaged over a
@@ -1226,16 +1445,16 @@ Reading the Report
 - Values with a unit are shown to two decimals. JSON keeps the full precision.
 - GPU IP Version is the graphics IP version the driver reports, in hex. It identifies the
   architecture: newer devices have higher values.
-- The report has no ECC section for now: ECC mode, the ECC and RAS error counts, Offline Pages
-  and Memory Repair are left out until reading the driver's RAS counters is reliable. Use
-  ``--query-gpu`` (for example ``--query-gpu ecc.errors.aggregate.total``) or ``stats -r`` for
-  them meanwhile.
+- Offline Pages counts the device memory pages the driver has retired after errors, on drivers
+  with page-offline support. Memory Repair says whether the device has had a repair performed,
+  such as remapping faulty memory. It is left out where the driver does not track repairs.
 - PCI: Host Max is the link capability of the root port the device is under, the CPU end of the
   path; a switch in between can limit the link further. PCIe Errors are the device's AER
   counters since it was enumerated, and Atomic Caps Inbound and Atomic Requests come from its
   PCI Express capability, which needs root. All of these are Linux only, and left out where the
   device or OS does not report them.
-- Fan Speed, the Performance Factors, Throttled Time, PCIe Replays Since Reset, the default, minimum and maximum power limits and Memory Power Draw come from Level
+- Fan Speed, the Performance Factors, Throttled Time, PCIe Replays Since Reset, ECC Mode >
+  Pending, the default, minimum and maximum power limits and Memory Power Draw come from Level
   Zero calls that many drivers do not implement; CRI's driver supplies none of them. They are
   printed where the driver supplies a value, and with ``--verbose`` otherwise.
 - GPU Power Readings: Average Power Draw is the card's draw over the window, Instantaneous Power
@@ -1258,25 +1477,57 @@ Reading the Report
   card node, and reads ``N/A`` on Windows. Slot Number is the physical PCI slot the platform
   firmware names, and reads ``N/A`` on systems whose firmware names none.
 - GPU Recovery Action says what the driver reports the device needs: ``None``, ``Reset`` (for
-  example a wedged device), or ``Reset to repair``.
+  example a wedged device), or ``Reset to repair``. A device whose state is not normal, for example
+  one in survivability mode, shows the action that state needs.
 - As root, the GFX firmware version is read from the GSC firmware interface, which takes about
   200 ms per device on some platforms. Devices are read in parallel, and the read overlaps
   the measurement window. On a device with an AMC the serial number and the board part number
   are read from the AMC, one after the other.
 - The slowdown and shutdown temperatures are the configured thresholds the
   :doc:`health` command compares against, not sensor readings. Without a threshold configured
-  for the device, the default shutdown temperature is lowered to the driver's maximum for that
-  sensor, as on CRI (125 C). The max operating temperatures are what the driver reports for each
+  for the device, the default GPU shutdown temperature is lowered to the driver's maximum, as on
+  CRI (125 C). Memory has a slowdown temperature only: LPDDR5 defines no shutdown temperature.
+  The max operating temperatures are what the driver reports for each
   sensor, on devices that report one.
 - On Windows the kernel-mode driver version reads ``N/A``.
-- Rows only some devices or drivers supply, such as the burst and peak power limits, are
+- Rows only some devices or drivers supply, such as the RAS categories under ECC Errors, are
   left out on a device without them, so it does not fill with ``N/A``; the JSON output leaves
   out the same rows. ``--verbose`` prints them all, and ``Not Supported``
   for a value the driver or OS says the device does not support; a value missing for another or
   an unknown reason stays ``N/A``.
 
-A device in survivability mode is listed with only its state and the recovery action
-(``Firmware update and GPU reset``).
+.. _query-device-states:
+
+A device that the compute runtime does not report, for example one in survivability mode, is
+listed after the other devices with only its state and the recovery action that state needs. The
+state comes from the driver (``zesDeviceGetState()``); for each state the driver reports, the
+action is:
+
+.. list-table::
+   :widths: 30 70
+   :header-rows: 1
+
+   * - Device State
+     - GPU Recovery Action
+   * - ``survivability mode (FDO)``
+     - ``FDO firmware update and GPU reset``
+   * - ``survivability mode``
+     - ``Firmware update and GPU reset``
+   * - ``GPU lost``
+     - ``Reboot``
+   * - ``driver not loaded``
+     - ``Load the kernel driver``
+   * - ``power off pending``
+     - ``Check the power-off reason``
+   * - ``wedged``
+     - ``Reset``
+   * - ``normal``
+     - What the reset reasons call for: ``None``, ``Reset`` or ``Reset to repair``
+   * - ``unknown`` (the driver cannot read the state)
+     - The same as ``normal`` when the reset reasons can be read, otherwise ``N/A``
+
+When the driver reports several states, the first one in this table is shown. A driver that
+reports no device state at all, as on Windows, shows the devices it reports as ``normal``.
 
 JSON Output
 -----------
@@ -1319,11 +1570,11 @@ Report on every device:
 
    xpu-smi query
 
-Report only memory and power for device 0:
+Report only memory and ECC for device 0:
 
 .. code-block:: text
 
-   xpu-smi query --device 0 --display MEMORY,POWER
+   xpu-smi query --device 0 --display MEMORY,ECC
 
 Save a report to a file:
 
